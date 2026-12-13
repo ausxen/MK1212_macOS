@@ -3,6 +3,9 @@
 import importlib.util
 import argparse
 import json
+import os
+import shutil
+import subprocess
 import struct
 import sys
 import tempfile
@@ -47,7 +50,550 @@ def write_pack(path, members, pack_type=3):
     path.write_bytes(body)
 
 
+@unittest.skipUnless(sys.platform == "darwin", "requires macOS architecture tools")
+class ArchitectureTests(unittest.TestCase):
+    def test_launcher_selects_arm_python_from_rosetta_parent(self):
+        probe = subprocess.run(["/usr/bin/arch", "-x86_64", "/bin/zsh", "-c", "true"], capture_output=True)
+        if probe.returncode:
+            self.skipTest("Rosetta is unavailable")
+        native_probe = subprocess.run([
+            "/usr/bin/arch", "-x86_64", "/bin/zsh", "-c",
+            "for p in /usr/bin/python3 /opt/homebrew/bin/python3 /usr/local/bin/python3; do "
+            "[[ -x $p ]] && /usr/bin/arch -arm64 $p -c "
+            "'import platform,sys; raise SystemExit(sys.version_info < (3,9) or platform.machine() != \"arm64\")' "
+            "2>/dev/null && exit 0; done; exit 1"], capture_output=True)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            macos = root / "Test.app/Contents/MacOS"
+            resources = root / "Test.app/Contents/Resources"
+            macos.mkdir(parents=True)
+            resources.mkdir()
+            launcher = macos / "Launcher"
+            shutil.copyfile(Path(__file__).resolve().parents[1] / "app/launcher", launcher)
+            (resources / "mk1212_mac_tool.py").write_text(
+                "import platform\nfrom pathlib import Path\n"
+                "Path(__file__).with_name('architecture.txt').write_text(platform.machine())\n")
+            env = dict(os.environ, HOME=directory)
+            subprocess.run(["/usr/bin/arch", "-x86_64", "/bin/zsh", str(launcher)],
+                           env=env, check=True, capture_output=True, timeout=30)
+            self.assertEqual((resources / "architecture.txt").read_text(), "arm64" if native_probe.returncode == 0 else "x86_64")
+
+    def test_built_converter_loads_and_runs_in_both_python_architectures(self):
+        with tempfile.TemporaryDirectory() as directory:
+            codec = Path(directory) / "codec.dylib"
+            script = Path(__file__).resolve().parents[1] / "scripts/build-dds-codec"
+            subprocess.run([str(script), str(codec)], check=True, capture_output=True)
+            architectures = subprocess.check_output(["/usr/bin/lipo", "-archs", str(codec)], text=True).split()
+            self.assertEqual(set(architectures), {"arm64", "x86_64"})
+            program = ("import ctypes,sys; c=ctypes.CDLL(sys.argv[1]); f=c.mk1212_dds_resize; "
+                       "f.argtypes=[ctypes.c_void_p,ctypes.c_int,ctypes.c_int,ctypes.c_int,"
+                       "ctypes.c_void_p,ctypes.c_int,ctypes.c_int]; f.restype=ctypes.c_int; "
+                       "s=ctypes.create_string_buffer(bytes([12,34,56,78])*16); "
+                       "d=ctypes.create_string_buffer(16); "
+                       "assert f(s,4,4,4,d,2,2)==0 and d.raw==bytes([12,34,56,78])*4")
+            for architecture in ("arm64", "x86_64"):
+                with self.subTest(architecture=architecture):
+                    probe = subprocess.run(["/usr/bin/arch", "-" + architecture, "/usr/bin/python3", "-c", "pass"], capture_output=True)
+                    if probe.returncode:
+                        continue  # That execution architecture is unavailable on this CI machine.
+                    subprocess.run(["/usr/bin/arch", "-" + architecture, "/usr/bin/python3", "-c", program, str(codec)],
+                                   check=True, capture_output=True, timeout=30)
+
+
 class DDSTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.codec_dir = tempfile.TemporaryDirectory()
+        codec = Path(cls.codec_dir.name) / "codec.dylib"
+        source = Path(__file__).resolve().parents[1] / "src/mk1212_dds_codec.cpp"
+        if not source.exists():
+            raise unittest.SkipTest("native DDS codec source is unavailable")
+        subprocess.run(["c++", "-std=c++17", "-O2", "-shared", "-fPIC", str(source), "-o", str(codec)], check=True, capture_output=True)
+        tool._DDS_CODEC_PATH = codec
+        tool._DDS_CODEC = None
+
+    @classmethod
+    def tearDownClass(cls):
+        tool._DDS_CODEC = None
+        tool._DDS_CODEC_PATH = None
+        cls.codec_dir.cleanup()
+
+    def test_codec_load_error_keeps_cause_without_personal_paths(self):
+        tool._DDS_CODEC = None
+        with patch.object(tool.ctypes, "CDLL", side_effect=OSError("dlopen(/Users/private/codec.dylib): code signature invalid")):
+            with self.assertRaises(tool.ToolError) as error:
+                tool.load_dds_codec()
+        self.assertIn("code signature invalid", str(error.exception))
+        self.assertNotIn("/Users/private", str(error.exception))
+
+    def test_missing_codec_reports_missing_or_inaccessible(self):
+        tool._DDS_CODEC = None
+        with patch.object(tool, "_DDS_CODEC_PATH", Path(self.codec_dir.name) / "missing.dylib"):
+            with self.assertRaisesRegex(tool.ToolError, "missing or inaccessible"):
+                tool.load_dds_codec()
+
+    def test_packaged_launch_checks_converter_before_preparing_cache(self):
+        args = argparse.Namespace(state_dir=self.codec_dir.name)
+        with patch.object(tool, "__file__", "/test/Example.app/Contents/Resources/mk1212_mac_tool.py"), \
+             patch.object(tool, "game_running", return_value=False), \
+             patch.object(tool, "preflight_launch_executable"), \
+             patch.object(tool, "load_dds_codec", side_effect=tool.ToolError("missing converter")), \
+             patch.object(tool, "prepare_launch_state") as prepare:
+            with self.assertRaisesRegex(tool.ToolError, "missing converter"):
+                tool.launch_command(args)
+            prepare.assert_not_called()
+
+    def test_reported_texture_dimensions_are_padded_with_complete_mips(self):
+        header = dds_header(2048, 2020, 12, b"DXT5", 0, 4)
+        info = tool.parse_dds(header)
+        source = header + bytes(sum(tool.dds_level_size(info, max(1, 2048 >> i), max(1, 2020 >> i)) for i in range(12)))
+        target = tool.parse_dds(dds_header(2048, 2048, 12, b"DXT5", 0, 4))
+        result, _ = tool.transform_dds(source, target)
+        repaired = tool.parse_dds(result)
+        self.assertEqual((repaired.width, repaired.height, repaired.effective_mips), (2048, 2048, 12))
+        tool.validate_dds_size(result, repaired)
+
+    def test_dxt_edge_padding_preserves_pixels_and_repeats_last_row(self):
+        for fourcc, block_size in ((b"DXT1", 8), (b"DXT3", 16), (b"DXT5", 16)):
+            with self.subTest(fourcc=fourcc):
+                # Distinct index rows make accidental repetition or damage visible.
+                block = bytes(range(block_size))
+                raw = block * (16 * 16)
+                source = dds_header(64, 63, 7, fourcc, 0, 4)
+                info = tool.parse_dds(source)
+                sizes = [tool.dds_level_size(info, max(1, 64 >> i), max(1, 63 >> i)) for i in range(7)]
+                source += b"".join((block * (size // block_size)) for size in sizes)
+                target = tool.parse_dds(dds_header(64, 64, 7, fourcc, 0, 4))
+                result, reason = tool.transform_dds(source, target)
+                output_info = tool.parse_dds(result)
+                output = tool.split_dds_levels(result, output_info)
+                self.assertEqual((output_info.width, output_info.height, len(output)), (64, 64, 7))
+                self.assertIn("bottom edge extended", reason)
+                self.assertEqual(output[0][:-16 * block_size], raw[:-16 * block_size])
+                before, after = block, output[0][-block_size:]
+                fields = [(4, 4, 8)] if fourcc == b"DXT1" else ([(0, 8, 16), (12, 4, 8)] if fourcc == b"DXT3" else [(2, 6, 12), (12, 4, 8)])
+                for offset, size, row_bits in fields:
+                    old = int.from_bytes(before[offset:offset + size], "little")
+                    new = int.from_bytes(after[offset:offset + size], "little")
+                    mask = (1 << row_bits) - 1
+                    self.assertEqual(new & ((1 << (3 * row_bits)) - 1), old & ((1 << (3 * row_bits)) - 1))
+                    self.assertEqual((new >> (3 * row_bits)) & mask, (old >> (2 * row_bits)) & mask)
+
+    def test_large_and_incomplete_nonuniform_dxt_promotions_are_converted(self):
+        for height, mips in ((32, 7), (63, 1)):
+            with self.subTest(height=height, mips=mips):
+                header = dds_header(64, height, mips, b"DXT5", 0, 4)
+                info = tool.parse_dds(header)
+                source = header + bytes(sum(tool.dds_level_size(info, max(1, 64 >> i), max(1, height >> i)) for i in range(mips)))
+                target = tool.parse_dds(dds_header(64, 64, 7, b"DXT5", 0, 4))
+                transformed, _ = tool.transform_dds(source, target)
+                info = tool.parse_dds(transformed)
+                self.assertEqual((info.width, info.height, info.effective_mips), (64, 64, 7))
+                tool.validate_dds_size(transformed, info)
+
+    def test_missing_mips_preserve_original_top_level_in_every_dxt_format(self):
+        for fourcc, block in ((b"DXT1", b"\x00\xf8\x00\xf8" + bytes(4)),
+                              (b"DXT3", bytes([0xff]) * 8 + b"\x00\xf8\x00\xf8" + bytes(4)),
+                              (b"DXT5", b"\xff\xff" + bytes(6) + b"\x00\xf8\x00\xf8" + bytes(4))):
+            with self.subTest(format=fourcc):
+                header = dds_header(16, 16, 1, fourcc, 0, 4)
+                raw = block * 16
+                target = tool.parse_dds(dds_header(16, 16, 5, fourcc, 0, 4))
+                converted, _ = tool.transform_dds(header + raw, target)
+                levels = tool.split_dds_levels(converted, tool.parse_dds(converted))
+                self.assertEqual(levels[0], raw)
+                self.assertEqual(len(levels), 5)
+                # Independently inspect the red RGB565 endpoints of a generated mip.
+                color = levels[1][0 if fourcc == b"DXT1" else 8:]
+                c0, c1 = struct.unpack_from("<HH", color)
+                self.assertGreaterEqual(max(c0 >> 11, c1 >> 11), 30)
+                self.assertIn(0xf800, (c0, c1))
+
+    def test_new_conversion_is_used_by_pack_planning_and_overlay(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            stock_dir = root / "TotalWarAttilaData/data"
+            stock_dir.mkdir(parents=True)
+            source_pack = root / "source.pack"
+            raw = bytes.fromhex("00f800f800000000") * 8
+            source = dds_header(16, 8, 1, b"DXT1", 0, 4) + raw
+            original = source_pack
+            write_pack(original, [("textures/leaf.dds", source)])
+            before = original.read_bytes()
+            write_pack(stock_dir / "data.pack", [("textures/leaf.dds", dds_header(32, 32, 6, b"DXT1", 0, 4))], 4)
+            plan, _ = tool.plan_compatibility(root, [original])
+            self.assertEqual(len(plan[0]["repairs"]), 1)
+            overlay = root / "overlay.pack"
+            tool.write_overlay(overlay, plan[0]["repairs"], 0)
+            _, entries = tool.read_pack(overlay)
+            with overlay.open("rb") as stream:
+                converted = tool.read_entry(stream, entries[0])
+            info = tool.parse_dds(converted)
+            self.assertEqual((info.width, info.height, info.effective_mips), (32, 32, 6))
+            tool.validate_dds_size(converted, info)
+            self.assertEqual(original.read_bytes(), before)
+
+    def test_truncated_compressed_texture_is_refused(self):
+        source = dds_header(16, 16, 1, b"DXT5", 0, 4) + bytes(16)
+        target = tool.parse_dds(dds_header(32, 32, 6, b"DXT5", 0, 4))
+        with self.assertRaisesRegex(tool.ToolError, "truncated"):
+            tool.transform_dds(source, target)
+
+    def test_transparent_dxt1_mips_keep_transparency(self):
+        block = bytes(4) + bytes([255]) * 4  # BC1 index 3 is transparent.
+        source = dds_header(16, 16, 1, b"DXT1", 0, 4) + block * 16
+        target = tool.parse_dds(dds_header(16, 16, 5, b"DXT1", 0, 4))
+        result, _ = tool.transform_dds(source, target)
+        levels = tool.split_dds_levels(result, tool.parse_dds(result))
+        self.assertEqual(levels[1][:8], block)
+
+    def test_uniform_alpha_is_preserved_in_generated_dxt5_mips(self):
+        block = bytes([128, 128]) + bytes(6) + bytes.fromhex("00f800f800000000")
+        source = dds_header(16, 16, 1, b"DXT5", 0, 4) + block * 16
+        target = tool.parse_dds(dds_header(16, 16, 5, b"DXT5", 0, 4))
+        result, _ = tool.transform_dds(source, target)
+        levels = tool.split_dds_levels(result, tool.parse_dds(result))
+        self.assertEqual(levels[1][:2], bytes([128, 128]))
+
+    def test_dxt5_to_stock_bgra_preserves_colour_and_alpha(self):
+        block = bytes([128, 128]) + bytes(6) + bytes.fromhex("00f800f800000000")
+        source = dds_header(4, 4, 1, b"DXT5", 0, 4) + block
+        stock = tool.parse_dds(dds_header(4, 4, 3))
+        converted, reason = tool.convert_dds_format(source, stock)
+        info = tool.parse_dds(converted)
+        levels = tool.split_dds_levels(converted, info)
+        self.assertEqual((info.fourcc, info.rgb_bits, info.masks), ("", 32, stock.masks))
+        self.assertEqual(levels[0], bytes([0, 0, 255, 128]) * 16)
+        self.assertEqual(levels[1], bytes([0, 0, 255, 128]) * 4)
+        self.assertIn("stock format contract", reason)
+
+    def test_format_conversion_decodes_varied_dxt_colour_and_alpha_indices(self):
+        # Literal BC blocks make the expected colors and alpha values
+        # independent of the encoder being tested.
+        colour_indices = sum((i % 4) << (2 * i) for i in range(16))
+        colour = struct.pack("<HHI", 0xf800, 0x001f, colour_indices)
+        alpha3 = sum(i << (4 * i) for i in range(16)).to_bytes(8, "little")
+        alpha5 = bytes([255, 0]) + sum((i % 8) << (3 * i) for i in range(16)).to_bytes(6, "little")
+        cases = ((b"DXT1", colour), (b"DXT3", alpha3 + colour), (b"DXT5", alpha5 + colour))
+        expected_colours = ((0, 0, 255), (255, 0, 0), (85, 0, 170), (170, 0, 85))
+        expected_alpha5 = (255, 0, 218, 182, 145, 109, 72, 36)
+        for fourcc, block in cases:
+            with self.subTest(format=fourcc):
+                source = dds_header(4, 4, 1, fourcc, 0, 4) + block
+                converted, _ = tool.convert_dds_format(source, tool.parse_dds(dds_header(4, 4, 3)))
+                raw = tool.split_dds_levels(converted, tool.parse_dds(converted))[0]
+                for i in range(16):
+                    alpha = 255 if fourcc == b"DXT1" else (i * 17 if fourcc == b"DXT3" else expected_alpha5[i % 8])
+                    self.assertEqual(tuple(raw[i * 4:i * 4 + 4]), expected_colours[i % 4] + (alpha,))
+
+    def test_bc1_stock_matches_opaque_bgra_and_preserves_translucent_bgra(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            stock_dir = root / "TotalWarAttilaData/data"
+            stock_dir.mkdir(parents=True)
+            pack = root / "source.pack"
+            pixels = bytes([0, 0, 255, 255, 255, 0, 0, 255]) * 8
+            source = dds_header(4, 4, 1) + pixels
+            write_pack(pack, [("a.dds", source), ("b.dds", source[:-1] + bytes([128]))])
+            stock = dds_header(4, 4, 3, b"DXT1", 0, 4) + bytes(24)
+            write_pack(stock_dir / "data.pack", [("a.dds", stock), ("b.dds", stock)], 4)
+            plan, _ = tool.plan_compatibility(root, [pack])
+            opaque, translucent = [r["data"] for r in plan[0]["repairs"]]
+            info = tool.parse_dds(opaque)
+            self.assertEqual((info.fourcc, info.effective_mips, len(opaque)), ("DXT1", 3, len(stock)))
+            decoded, _ = tool.convert_dds_format(opaque, tool.parse_dds(source))
+            self.assertEqual(decoded[128:192], pixels)
+            info = tool.parse_dds(translucent)
+            self.assertEqual((info.fourcc, info.rgb_bits, info.effective_mips), ("", 32, 3))
+            self.assertEqual(info.masks, tool.parse_dds(source).masks)
+            levels = tool.split_dds_levels(translucent, info)
+            self.assertEqual([len(level) for level in levels], [64, 16, 4])
+            self.assertEqual(levels[0], pixels[:-1] + bytes([128]))
+
+    def test_opaque_bc1_requires_matching_dimensions_and_all_authored_levels(self):
+        source = dds_header(4, 4, 2) + bytes([1, 2, 3, 255]) * 20
+        info = tool.parse_dds(source)
+        stock = tool.parse_dds(dds_header(4, 4, 3, b"DXT1", 0, 4))
+        self.assertTrue(tool.needs_bc1_opaque(source, info, stock))
+        for alpha in (0, 127, 254):
+            self.assertFalse(tool.needs_bc1_opaque(source[:-1] + bytes([alpha]), info, stock))
+        larger = tool.parse_dds(dds_header(8, 8, 4, b"DXT1", 0, 4))
+        self.assertFalse(tool.needs_bc1_opaque(source, info, larger))
+        self.assertFalse(tool.needs_bc1_opaque(source, info, tool.replace(stock, mip_count=2)))
+        with self.assertRaisesRegex(tool.ToolError, "truncated"):
+            tool.needs_bc1_opaque(source[:-1], info, stock)
+
+    def test_settlement_strip_uses_exact_authored_levels_and_stock_count(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            folder = root / "TotalWarAttilaData/data"
+            folder.mkdir(parents=True)
+            key = "unseen/future_pack/example_gloss_map.dds"
+            header = dds_header(16, 128, 8, b"DXT1", 0, 4)
+            info = tool.parse_dds(header)
+            levels = [bytes([i]) * tool.dds_level_size(info, max(1, 16 >> i), 128 >> i)
+                      for i in range(8)]
+            stock = dds_header(4, 32, 5, b"DXT1", 0, 4) + bytes(sum(map(len, levels[2:7])))
+            write_pack(folder / "data.pack", [(k, stock) for k in tool.material_keys(key)], 4)
+            pack = root / "mod.pack"
+            write_pack(pack, [(key, header + b"".join(levels))])
+            before = pack.read_bytes()
+            plan, _ = tool.plan_compatibility(root, [pack])
+            output = plan[0]["repairs"][0]["data"]
+            result = tool.parse_dds(output)
+            self.assertEqual((result.width, result.height, result.pitch_or_linear), (4, 32, 64))
+            self.assertEqual(tool.split_dds_levels(output, result), levels[2:7])
+            self.assertEqual(pack.read_bytes(), before)
+
+    def test_settlement_strip_generates_missing_levels_and_rejects_truncation(self):
+        source = dds_header(32, 256, 1, b"DXT5", 0, 4) + (bytes([128])*2 + bytes(14))*512
+        info = tool.parse_dds(source)
+        stock = tool.parse_dds(dds_header(4, 32, 6, b"DXT5", 0, 4))
+        key = "rigidmodels/campaign/settlements/textures/new_normal.dds"
+        contracts = {k: stock for k in tool.material_keys(key)}
+        self.assertEqual(tool.atlas_offset(key, info, stock, contracts), 3)
+        result, _ = tool.fit_atlas(source, info, stock, 3)
+        levels = tool.split_dds_levels(result, tool.parse_dds(result))
+        self.assertEqual(len(levels), 6)
+        self.assertTrue(all(level[:2] == bytes([128,128]) for level in levels))
+        with self.assertRaisesRegex(tool.ToolError, "truncated"):
+            tool.fit_atlas(source[:-1], info, stock, 3)
+        for other in [tool.replace(stock, height=16), tool.replace(stock, fourcc="DXT1"),
+                      tool.replace(stock, width=4, height=4)]:
+            self.assertEqual(tool.atlas_offset(key, info, other, contracts), 0)
+        self.assertEqual(tool.atlas_offset("ui/new_normal.dds", info, stock, contracts), 0)
+
+    def test_binary_cutout_repair_matches_stock_and_preserves_mask(self):
+        colour = bytes.fromhex("00f800f800000000")
+        stock = dds_header(4, 4, 3, b"DXT1", 0, 4) + bytes(24)
+        for fmt, alpha in [(b"DXT3", bytes([0xf0])*8),
+                           (b"DXT5", bytes([0,255]) + sum((i%2) << (3*i) for i in range(16)).to_bytes(6, "little"))]:
+            with self.subTest(fmt=fmt), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                folder = root / "TotalWarAttilaData/data"
+                folder.mkdir(parents=True)
+                source = dds_header(4, 4, 1, fmt, 0, 4) + alpha + colour
+                write_pack(root / "mod.pack", [("mask.dds", source)])
+                write_pack(folder / "data.pack", [("mask.dds", stock)], 4)
+                plan, _ = tool.plan_compatibility(root, [root / "mod.pack"])
+                result = plan[0]["repairs"][0]["data"]
+                self.assertEqual(tool.parse_dds(result).fourcc, "DXT1")
+                self.assertEqual(len(result), len(stock))
+                decoded, _ = tool.convert_dds_format(result, tool.parse_dds(dds_header(4,4,3)))
+                self.assertEqual(decoded[131:192:4], bytes([0,255])*8)
+
+    def test_bc1_accepts_opaque_and_rejects_graded_lower_mip(self):
+        target = tool.parse_dds(dds_header(4,4,3,b"DXT1",0,4))
+        header = dds_header(4,4,2,b"DXT3",0,4)
+        opaque = bytes([255])*8 + bytes(8)
+        binary = bytes([0xf0])*8 + bytes(8)
+        graded = bytes([0x88])*8 + bytes(8)
+        self.assertTrue(tool.needs_bc1_compressed(header + opaque * 2, tool.parse_dds(header), target))
+        for blocks in [binary + graded, graded + binary]:
+            self.assertFalse(tool.needs_bc1_compressed(header + blocks, tool.parse_dds(header), target))
+
+    def test_priority_and_opaque_rule_for_unseen_paths_and_complete_chains(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            folder = root / "TotalWarAttilaData/data"
+            folder.mkdir(parents=True)
+            key = "future/arbitrary.dds"
+            stock = dds_header(4,4,3,b"DXT1",0,4) + bytes(24)
+            write_pack(folder / "data.pack", [(key, stock)], 4)
+            packs = [root / "high.pack", root / "low.pack"]
+            for n, pack in enumerate(packs):
+                block = bytes([255,255]) + bytes(6) + struct.pack("<HHI", 0xf800 >> n, 0, 0)
+                write_pack(pack, [(key.upper() if n else key, dds_header(4,4,3,b"DXT5",0,4) + block*3)])
+            for order in (packs, packs[::-1]):
+                plan, _ = tool.plan_compatibility(root, order)
+                self.assertEqual(plan[0]["source"], order[0])
+                self.assertEqual(plan[1]["dds_audit"]["shadowed"], 1)
+                for item in plan:
+                    repair = item["repairs"][0]
+                    self.assertEqual(repair["winning_order"], 1)
+                    self.assertEqual(tool.parse_dds(repair["data"]).fourcc, "DXT1")
+                self.assertNotEqual(plan[0]["repairs"][0]["data"], plan[1]["repairs"][0]["data"])
+
+    def test_validator_rejects_pitch_truncation_and_wrong_channels(self):
+        data = dds_header(4,4,3,b"DXT1",0,4) + bytes(24)
+        info = tool.parse_dds(data)
+        good = tool.patch_dds_header(data,4,4,3,8) + data[128:]
+        tool.validate_repair(good, info, info)
+        for bad in (data, good[:-1]):
+            with self.assertRaises(tool.ToolError):
+                tool.validate_repair(bad, info, info)
+        with self.assertRaises(tool.ToolError):
+            tool.validate_repair(good, info, tool.replace(info, fourcc="DXT5"))
+
+    def test_luminance_storage_and_bgra_reorder(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            folder = root / "TotalWarAttilaData/data"
+            folder.mkdir(parents=True)
+            lum = bytearray(dds_header(4,4,3,bytes(4),8,0x20000))
+            struct.pack_into("<4I", lum, 92, 255,0,0,0)
+            write_pack(folder / "data.pack", [("a.dds", lum + bytes(21)),
+                       ("b.dds", dds_header(4,4,3) + bytes(84))], 4)
+            rgba = bytearray(dds_header(4,4,3))
+            struct.pack_into("<4I", rgba, 92, 255,65280,16711680,4278190080)
+            write_pack(root / "mod.pack", [("a.dds", dds_header(4,4,1,b"DXT5",0,4) + bytes(16)),
+                       ("b.dds", rgba + bytes([1,2,3,4])*21)])
+            plan, _ = tool.plan_compatibility(root, [root / "mod.pack"])
+            a,b = plan[0]["repairs"]
+            self.assertEqual(tool.parse_dds(a["data"]).fourcc, "DXT5")
+            self.assertEqual(b["data"][128:], bytes([3,2,1,4])*21)
+
+    def test_truncated_matching_override_is_refused_even_without_conversion(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            folder = root / "TotalWarAttilaData/data"
+            folder.mkdir(parents=True)
+            data = dds_header(4,4,3,b"DXT1",0,4) + bytes(24)
+            write_pack(folder / "data.pack", [("same.dds", data)], 4)
+            write_pack(root / "mod.pack", [("same.dds", data[:-1])])
+            with self.assertRaisesRegex(tool.ToolError, "truncated DDS"):
+                tool.plan_compatibility(root, [root / "mod.pack"])
+
+    def test_source_change_during_build_cannot_publish_profile(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "mod.pack"
+            write_pack(path, [("new.lua", b"-- first")])
+            records = [tool.source_record(path, 3)]
+            def progress(message):
+                if message.startswith("Cloning pack"):
+                    os.utime(path, ns=(records[0]["mtime_ns"], records[0]["mtime_ns"] - 1000000000))
+            with self.assertRaisesRegex(tool.ToolError, "changed during cache preparation"):
+                tool.build_profile_cache(root / "state", root, records, progress=progress)
+            self.assertFalse(list((root / "TotalWarAttilaData/.mk1212-cache/profiles").iterdir()))
+
+    def test_bc1_four_colour_block_preserved_and_normal_flag_not_invented(self):
+        block = struct.pack("<HHI", 0xf800, 0x001f, 0xe4e4e4e4)
+        source = dds_header(4, 4, 1, b"DXT1", 0, 4) + block
+        stock = tool.parse_dds(dds_header(4, 4, 3, b"DXT5", 0, 0x80000004))
+        output, _ = tool.convert_dds_format(source, stock)
+        self.assertEqual(output[136:144], block)
+        self.assertEqual(tool.parse_dds(output).pf_flags, 4)
+
+    def test_missing_mips_filter_before_compression(self):
+        # The 2x2 mip cannot represent all four colors in a single BC1 block.
+        colours = [bytes(c) for c in [(0,0,255,255), (255,0,0,255),
+                                      (0,255,0,255), (255,255,255,255)]]
+        pixels = b"".join(colours[(y//2)*2+x//2] for y in range(4) for x in range(4))
+        source = dds_header(4, 4, 1) + pixels
+        target = tool.parse_dds(dds_header(4, 4, 3, b"DXT1", 0, 4))
+        output, _ = tool.convert_dds_format(source, target)
+        decoded, _ = tool.convert_dds_format(output, tool.parse_dds(source))
+        for channel in decoded[-4:-1]:
+            self.assertLessEqual(abs(channel - 128), 5)
+
+    def test_dxt1_to_stock_dxt5_preserves_transparency(self):
+        block = bytes(4) + bytes([255]) * 4
+        source = dds_header(4, 4, 1, b"DXT1", 0, 4) + block
+        stock = tool.parse_dds(dds_header(4, 4, 3, b"DXT5", 0, 4))
+        converted, _ = tool.convert_dds_format(source, stock)
+        info = tool.parse_dds(converted)
+        self.assertEqual(info.fourcc, "DXT5")
+        for level in tool.split_dds_levels(converted, info):
+            self.assertEqual(level[:2], bytes(2))
+
+    def test_format_contract_repair_is_planned_for_same_size_mips(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            stock_dir = root / "TotalWarAttilaData/data"
+            stock_dir.mkdir(parents=True)
+            pack = root / "source.pack"
+            block = bytes.fromhex("00f800f800000000")
+            source = dds_header(4, 4, 3, b"DXT1", 0, 4) + block * 3
+            write_pack(pack, [("textures/example.dds", source)])
+            stock = dds_header(4, 4, 3, b"DXT5", 0, 4) + bytes(48)
+            write_pack(stock_dir / "data.pack", [("textures/example.dds", stock)], 4)
+            before = pack.read_bytes()
+            plan, _ = tool.plan_compatibility(root, [pack])
+            self.assertEqual(len(plan[0]["repairs"]), 1)
+            repaired = plan[0]["repairs"][0]["data"]
+            self.assertEqual(tool.parse_dds(repaired).fourcc, "DXT5")
+            self.assertEqual(pack.read_bytes(), before)
+
+    def test_format_contract_checks_row_size_and_lower_mips(self):
+        for width, height, stock_width, stock_height in ((8, 16, 8, 8), (8, 8, 4, 4)):
+            with self.subTest(source=(width, height), stock=(stock_width, stock_height)), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                stock_dir = root / "TotalWarAttilaData/data"
+                stock_dir.mkdir(parents=True)
+                header = dds_header(width, height, max(width, height).bit_length(), b"DXT1", 0, 4)
+                info = tool.parse_dds(header)
+                source = header + bytes(sum(tool.dds_level_size(info, max(1, width >> i), max(1, height >> i)) for i in range(info.effective_mips)))
+                stock_header = dds_header(stock_width, stock_height, max(stock_width, stock_height).bit_length(), b"DXT5", 0, 4)
+                stock_info = tool.parse_dds(stock_header)
+                stock = stock_header + bytes(sum(tool.dds_level_size(stock_info, max(1, stock_width >> i), max(1, stock_height >> i)) for i in range(stock_info.effective_mips)))
+                pack = root / "source.pack"
+                write_pack(pack, [("textures/example.dds", source)])
+                write_pack(stock_dir / "data.pack", [("textures/example.dds", stock)], 4)
+                plan, _ = tool.plan_compatibility(root, [pack])
+                self.assertEqual(len(plan[0]["repairs"]), 1)
+                self.assertEqual(tool.parse_dds(plan[0]["repairs"][0]["data"]).fourcc, "DXT5")
+
+    def test_format_conversion_refuses_unknown_stock_channel_masks(self):
+        block = bytes([128, 128]) + bytes(6) + bytes.fromhex("00f800f800000000")
+        source = dds_header(4, 4, 1, b"DXT5", 0, 4) + block
+        header = bytearray(dds_header(4, 4, 3))
+        struct.pack_into("<I", header, 104, 0)
+        with self.assertRaisesRegex(tool.ToolError, "unsupported DDS pixel layout"):
+            tool.convert_dds_format(source, tool.parse_dds(header))
+
+    def test_promoted_missing_mips_preserve_existing_matching_level(self):
+        block = bytes.fromhex("00f800f800000000")
+        source = dds_header(16, 16, 1, b"DXT1", 0, 4) + block * 16
+        target = tool.parse_dds(dds_header(32, 32, 6, b"DXT1", 0, 4))
+        result, _ = tool.transform_dds(source, target)
+        levels = tool.split_dds_levels(result, tool.parse_dds(result))
+        self.assertEqual(levels[1], block * 16)
+
+    def test_nonuniform_rgba_promotion_updates_pitch(self):
+        source = dds_header(3, 2, 1) + bytes([10, 20, 30, 40]) * 6
+        target = tool.parse_dds(dds_header(6, 5, 3))
+        result, _ = tool.transform_dds(source, target)
+        info = tool.parse_dds(result)
+        self.assertEqual((info.width, info.height, info.pitch_or_linear), (6, 5, 120))
+        self.assertEqual(tool.split_dds_levels(result, info)[0], bytes([10, 20, 30, 40]) * 30)
+
+    def test_uncompressed_header_uses_declared_pitch_or_linear_size(self):
+        for flags, expected in ((0x81007, 8 * 4 * 4), (0x100f, 8 * 4)):
+            with self.subTest(flags=flags):
+                header = bytearray(dds_header(8, 4, 1))
+                struct.pack_into("<I", header, 8, flags)
+                source = bytes(header) + bytes(8 * 4 * 4)
+                target = tool.parse_dds(dds_header(8, 4, 4))
+                result, _ = tool.transform_dds(source, target)
+                info = tool.parse_dds(result)
+                self.assertEqual(info.pitch_or_linear, expected)
+                self.assertEqual(info.flags & (0x8 | 0x80000), flags & (0x8 | 0x80000))
+
+    def test_odd_dimensions_can_be_promoted_and_generated(self):
+        header = dds_header(5, 3, 1, b"DXT5", 0, 4)
+        source = header + bytes(32)
+        target = tool.parse_dds(dds_header(10, 6, 4, b"DXT5", 0, 4))
+        converted, _ = tool.transform_dds(source, target)
+        info = tool.parse_dds(converted)
+        self.assertEqual((info.width, info.height, info.effective_mips), (10, 6, 4))
+        tool.validate_dds_size(converted, info)
+
+    def test_invalid_mip_count_is_refused(self):
+        source = dds_header(4, 4, 9, b"DXT1", 0, 4) + bytes(72)
+        target = tool.parse_dds(dds_header(8, 8, 4, b"DXT1", 0, 4))
+        with self.assertRaisesRegex(tool.ToolError, "invalid DDS mip count"):
+            tool.transform_dds(source, target)
+
+    def test_cubemap_and_volume_contracts_are_refused(self):
+        source = dds_header(4, 4, 1, b"DXT1", 0, 4) + bytes(8)
+        for flags in (0x200, 0x200000):
+            with self.subTest(flags=flags):
+                header = bytearray(dds_header(8, 8, 4, b"DXT1", 0, 4))
+                struct.pack_into("<I", header, 112, flags)
+                with self.assertRaisesRegex(tool.ToolError, "cubemap/volume"):
+                    tool.transform_dds(source, tool.parse_dds(header))
+
     def test_uncompressed_missing_mips_are_synthesized(self):
         width, height = 8, 4
         raw = bytes((i % 251 for i in range(width * height * 4)))
@@ -483,17 +1029,32 @@ class TransientProfileTests(unittest.TestCase):
                 tool.preflight_launch_executable(argparse.Namespace(game_root=None), state_dir)
             self.assertEqual(order, ["recover", "validate"])
 
-    def test_workshop_source_change_still_uses_existing_rebuild_flow(self):
-        records = [{"name": "updated.pack"}]
-        state = {"source_packs": records}
-        with patch.object(tool, "changed_source_records", return_value=records), \
-             patch.object(tool, "confirm_source_rebuild", return_value=True) as confirm, \
-             patch.object(tool, "rebuild_profiles_for_current_sources") as rebuild:
-            self.assertTrue(tool.rebuild_changed_workshop_sources_for_launch(
-                Path("/state"), state
-            ))
-        confirm.assert_called_once_with(records)
-        rebuild.assert_called_once_with(Path("/state"), state)
+    def test_workshop_changes_refresh_automatically_and_fail_closed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            pack = root / "new.pack"
+            pack.write_bytes(b"abc")
+            record = tool.source_record(pack, 3)
+            state = {"source_packs": [record]}
+            with patch.object(tool, "game_running", return_value=False), \
+                 patch.object(tool, "start_rebuild_progress_window", return_value=root / "done") as window, \
+                 patch.object(tool, "rebuild_profiles_for_current_sources") as rebuild:
+                tool.rebuild_changed_workshop_sources_for_launch(root, state)
+                window.assert_not_called()
+                pack.write_bytes(b"def")
+                os.utime(pack, ns=(record["mtime_ns"], record["mtime_ns"]))
+                record["ctime_ns"] -= 1
+                self.assertTrue(tool.rebuild_changed_workshop_sources_for_launch(root, state))
+                rebuild.assert_called_once_with(root, state)
+                self.assertEqual(json.loads((root / "done").read_text())["status"], "success")
+                rebuild.side_effect = tool.ToolError("invalid pack")
+                with self.assertRaisesRegex(tool.ToolError, "invalid pack"):
+                    tool.rebuild_changed_workshop_sources_for_launch(root, state)
+                self.assertEqual(json.loads((root / "done").read_text())["status"], "failed")
+                (root / "activation.json").touch()
+                with self.assertRaisesRegex(tool.ToolError, "inactive"):
+                    tool.rebuild_changed_workshop_sources_for_launch(root, state)
+                self.assertEqual(rebuild.call_count, 2)
 
     def test_native_error_helper_receives_error_mode_configuration(self):
         with patch.object(tool, "launcher_gui_path", return_value=Path("/tmp/gui")), \

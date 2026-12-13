@@ -72,6 +72,8 @@ After that:
 
 **Clear Cache** deletes the entire launcher cache (including saved recovery files) to free disk space while keeping your submod choices. Use **Rebuild Cache** or **Launch** to recreate the needed files.
 
+**Check for Updates** in the top right checks the latest public launcher release on GitHub. If a newer version is available, choose **Download Update** to open its disk image in your browser. Quit the launcher before running the installer. This check only runs when you click the button.
+
 If something gets weird later, **Rebuild Cache** clears existing cached files first, then recreates the launcher’s generated files from your Steam Workshop subscriptions. **Help** explains the basics without making you come back here and read all this again.
 
 ### What It Looks Like
@@ -113,7 +115,7 @@ _Something broke? Don’t reach for the xans yet. Let's try the obvious stuff fi
 Give it a few minutes. The first launch has more setup to do than later ones.
 
 **Things were working, then Steam Workshop updated something and now they're weird.**  
-Hit **Rebuild Cache** in the launcher and let it rebuild from your current Workshop files.
+Let Steam finish downloading and launch as usual. Version 0.8.4 refreshes changed packs automatically. If problems persist, try **Rebuild Cache**.
 
 **I changed my submods and it's taking a while again.**  
 That's normal the first time you use a new combination. Once it's built, later launches should be much quicker.
@@ -243,7 +245,7 @@ If Steam or Feral updates ATTILA to a build I haven't tested yet, you'll get an 
 
 It does this **before activating mods, applying the ten-slot patch, or launching the game**, and it checks again immediately before activation in case the executable somehow changes halfway through the process.
 
-Workshop updates are different. If MK1212 or one of your submods changes, the launcher uses its normal cache rebuild process instead.
+Workshop updates are different. If MK1212 or one of your submods changes, the launcher automatically refreshes the affected cache after you confirm your selection.
 
 _It's annoyingly cautious, I know. I'll try to get rid of this limitation in a future version._
 

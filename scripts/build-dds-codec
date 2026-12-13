@@ -1,0 +1,17 @@
+#!/bin/zsh
+set -euo pipefail
+repo_root="${0:A:h:h}"
+output="${1:-$repo_root/build/libmk1212-dds-codec.dylib}"
+signing_identity="${CODESIGN_IDENTITY:--}"
+mkdir -p "${output:h}"
+/usr/bin/xcrun clang++ -arch arm64 -arch x86_64 -dynamiclib -mmacosx-version-min=12.0 \
+    -std=c++17 -O2 -Wall -Wextra -Werror \
+    -Wl,-install_name,@rpath/libmk1212-dds-codec.dylib \
+    "$repo_root/src/mk1212_dds_codec.cpp" -o "$output"
+sign_args=(--force --sign "$signing_identity")
+if [[ "$signing_identity" != "-" ]]; then
+    sign_args+=(--options runtime --timestamp)
+fi
+/usr/bin/codesign "${sign_args[@]}" "$output"
+/usr/bin/codesign --verify --strict "$output"
+print "$output"

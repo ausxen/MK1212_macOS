@@ -4,20 +4,31 @@ log_root="${HOME}/Library/Logs/MK1212 Mac Launcher"
 mkdir -p "$log_root"
 error_log="$log_root/last-launch-error.log"
 
-python_bin=""
+python_command=()
+# The system python3 can be a developer-tools stub that launches a different
+# interpreter under Rosetta even when arch requests ARM. Verify the final
+# interpreter before choosing it, then allow a compatible fallback.
 for candidate in /usr/bin/python3 /opt/homebrew/bin/python3 /usr/local/bin/python3; do
-    if [[ -x "$candidate" ]] && "$candidate" -c 'import sys; raise SystemExit(sys.version_info < (3, 9))' 2>/dev/null; then
-        python_bin="$candidate"
+    if [[ -x "$candidate" ]] && /usr/bin/arch -arm64 "$candidate" -c 'import platform,sys; raise SystemExit(sys.version_info < (3, 9) or platform.machine() != "arm64")' 2>/dev/null; then
+        python_command=(/usr/bin/arch -arm64 "$candidate")
         break
     fi
 done
+if (( ${#python_command} == 0 )); then
+    for candidate in /usr/bin/python3 /opt/homebrew/bin/python3 /usr/local/bin/python3; do
+        if [[ -x "$candidate" ]] && "$candidate" -c 'import sys; raise SystemExit(sys.version_info < (3, 9))' 2>/dev/null; then
+            python_command=("$candidate")
+            break
+        fi
+    done
+fi
 
-if [[ -z "$python_bin" ]]; then
+if (( ${#python_command} == 0 )); then
     /usr/bin/osascript -e 'display alert "MK1212 Mac Launcher" message "Python 3.9 or newer was not found. Install Python, then try again." as critical buttons {"OK"} default button "OK"'
     exit 1
 fi
 
-"$python_bin" "$tool_path" launch 2>"$error_log"
+"${python_command[@]}" "$tool_path" launch 2>"$error_log"
 exit_code=$?
 if (( exit_code != 0 && exit_code != 3 )); then
     message="$(tail -n 8 "$error_log")"

@@ -1,4 +1,5 @@
 #import <Cocoa/Cocoa.h>
+#import "mk1212_updates.h"
 
 static NSPasteboardType const MKSubmodRowType = @"local.mk1212.launcher.submod-row";
 
@@ -26,6 +27,7 @@ static NSPasteboardType const MKSubmodRowType = @"local.mk1212.launcher.submod-r
 @property(nonatomic, nullable) NSProgressIndicator *progressIndicator;
 @property(nonatomic, nullable) NSTimer *progressTimer;
 @property(nonatomic) BOOL emittedResult;
+@property(nonatomic, nullable) NSURLSessionDataTask *updateTask;
 - (instancetype)initWithConfig:(NSDictionary *)config;
 - (void)buildWindow;
 - (void)buildErrorWindow;
@@ -144,6 +146,11 @@ static MKLauncherController *MKController = nil;
     NSTextField *title = [NSTextField labelWithString:@"Choose and order submods"];
     title.font = [NSFont systemFontOfSize:22 weight:NSFontWeightSemibold];
 
+    NSButton *updates = [NSButton buttonWithTitle:@"Check for Updates"
+                                          target:self action:@selector(checkForUpdates:)];
+    updates.bezelStyle = NSBezelStyleRounded;
+    updates.toolTip = @"Check GitHub for a newer version of the launcher.";
+
     NSTextField *explanation = [NSTextField wrappingLabelWithString:
         @"Check the submods to use, then drag rows into priority order. "
          "The top row has highest priority. Core MK1212 packs are always enabled."];
@@ -221,7 +228,7 @@ static MKLauncherController *MKController = nil;
     buttonRow.spacing = 10;
     buttonRow.alignment = NSLayoutAttributeCenterY;
 
-    NSArray<NSView *> *views = @[title, explanation, scroll, emptyLabel, statusLabel, buttonRow];
+    NSArray<NSView *> *views = @[title, updates, explanation, scroll, emptyLabel, statusLabel, buttonRow];
     for (NSView *view in views) {
         view.translatesAutoresizingMaskIntoConstraints = NO;
         [content addSubview:view];
@@ -230,24 +237,26 @@ static MKLauncherController *MKController = nil;
     [NSLayoutConstraint activateConstraints:@[
         [title.topAnchor constraintEqualToAnchor:content.topAnchor constant:22],
         [title.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:24],
-        [title.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-24],
+        [title.trailingAnchor constraintLessThanOrEqualToAnchor:updates.leadingAnchor constant:-12],
+        [updates.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-24],
+        [updates.centerYAnchor constraintEqualToAnchor:title.centerYAnchor],
         [explanation.topAnchor constraintEqualToAnchor:title.bottomAnchor constant:8],
         [explanation.leadingAnchor constraintEqualToAnchor:title.leadingAnchor],
-        [explanation.trailingAnchor constraintEqualToAnchor:title.trailingAnchor],
+        [explanation.trailingAnchor constraintEqualToAnchor:updates.trailingAnchor],
         [scroll.topAnchor constraintEqualToAnchor:explanation.bottomAnchor constant:16],
         [scroll.leadingAnchor constraintEqualToAnchor:title.leadingAnchor],
-        [scroll.trailingAnchor constraintEqualToAnchor:title.trailingAnchor],
+        [scroll.trailingAnchor constraintEqualToAnchor:updates.trailingAnchor],
         [scroll.bottomAnchor constraintEqualToAnchor:statusLabel.topAnchor constant:-12],
         [emptyLabel.centerXAnchor constraintEqualToAnchor:scroll.centerXAnchor],
         [emptyLabel.centerYAnchor constraintEqualToAnchor:scroll.centerYAnchor],
         [emptyLabel.leadingAnchor constraintGreaterThanOrEqualToAnchor:scroll.leadingAnchor constant:20],
         [emptyLabel.trailingAnchor constraintLessThanOrEqualToAnchor:scroll.trailingAnchor constant:-20],
         [statusLabel.leadingAnchor constraintEqualToAnchor:title.leadingAnchor],
-        [statusLabel.trailingAnchor constraintEqualToAnchor:title.trailingAnchor],
+        [statusLabel.trailingAnchor constraintEqualToAnchor:updates.trailingAnchor],
         [statusLabel.bottomAnchor constraintEqualToAnchor:buttonRow.topAnchor constant:-12],
         [statusLabel.heightAnchor constraintGreaterThanOrEqualToConstant:16],
         [buttonRow.leadingAnchor constraintEqualToAnchor:title.leadingAnchor],
-        [buttonRow.trailingAnchor constraintEqualToAnchor:title.trailingAnchor],
+        [buttonRow.trailingAnchor constraintEqualToAnchor:updates.trailingAnchor],
         [buttonRow.bottomAnchor constraintEqualToAnchor:content.bottomAnchor constant:-20],
         [buttonRow.heightAnchor constraintEqualToConstant:32],
     ]];
@@ -563,6 +572,68 @@ static MKLauncherController *MKController = nil;
     [NSApp activateIgnoringOtherApps:YES];
 }
 
+- (void)checkForUpdates:(NSButton *)button {
+    if (self.updateTask || self.emittedResult) return;
+    button.enabled = NO;
+    button.title = @"Checking…";
+    NSString *installed = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
+    NSURLSessionConfiguration *config = NSURLSessionConfiguration.ephemeralSessionConfiguration;
+    config.timeoutIntervalForRequest = 10;
+    config.timeoutIntervalForResource = 15;
+    config.requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
+    config.HTTPShouldSetCookies = NO;
+    config.URLCredentialStorage = nil;
+    NSURLSession *session = [NSURLSession sessionWithConfiguration:config];
+    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:MKLatestAPI]];
+    [request setValue:@"MK1212-Mac-Launcher" forHTTPHeaderField:@"User-Agent"];
+    [request setValue:@"application/vnd.github+json" forHTTPHeaderField:@"Accept"];
+    self.updateTask = [session dataTaskWithRequest:request completionHandler:
+        ^(NSData *data, NSURLResponse *response, NSError *error) {
+        NSInteger status = !error && [response isKindOfClass:NSHTTPURLResponse.class]
+            ? ((NSHTTPURLResponse *)response).statusCode : 0;
+        NSDictionary *info = MKReleaseInfo(data, status, installed);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.updateTask = nil;
+            button.title = @"Check for Updates";
+            button.enabled = YES;
+            if (self.emittedResult || self.window.attachedSheet) return;
+            NSAlert *alert = [[NSAlert alloc] init];
+            NSString *url = info[@"url"];
+            if (!info) {
+                alert.messageText = @"Couldn’t check for updates";
+                alert.informativeText = (status == 403 || status == 429)
+                    ? @"GitHub declined the request. Try again later or view releases in your browser."
+                    : @"Check your internet connection or view the launcher releases on GitHub.";
+                [alert addButtonWithTitle:@"View Releases"];
+                url = MKReleases;
+            } else if (url) {
+                alert.messageText = [NSString stringWithFormat:@"MK1212 Mac Launcher %@ is available", info[@"latest"]];
+                alert.informativeText = [NSString stringWithFormat:@"You’re running version %@. %@",
+                    info[@"current"], info[@"download"] ?
+                    @"Download the disk image from GitHub, then quit the launcher before running the installer." :
+                    @"Open the GitHub release page for download options."];
+                [alert addButtonWithTitle:info[@"download"] ? @"Download Update" : @"View Release"];
+            } else {
+                alert.messageText = @"No newer release available";
+                alert.informativeText = [NSString stringWithFormat:@"Running version %@\nLatest GitHub release %@",
+                                         info[@"current"], info[@"latest"]];
+            }
+            [alert addButtonWithTitle:url ? @"Cancel" : @"OK"];
+            [alert beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse result) {
+                if (url && result == NSAlertFirstButtonReturn &&
+                    ![NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:url]]) {
+                    NSAlert *failure = [[NSAlert alloc] init];
+                    failure.messageText = @"Couldn’t open your browser";
+                    failure.informativeText = MKReleases;
+                    [failure beginSheetModalForWindow:self.window completionHandler:nil];
+                }
+            }];
+        });
+    }];
+    [self.updateTask resume];
+    [session finishTasksAndInvalidate];
+}
+
 - (void)showHelp:(id)sender {
     (void)sender;
     if (self.helpWindow == nil) {
@@ -587,6 +658,7 @@ static MKLauncherController *MKController = nil;
 - (void)emitAction:(NSString *)action {
     if (self.emittedResult) return;
     self.emittedResult = YES;
+    [self.updateTask cancel];
     NSMutableArray<NSString *> *selected = [NSMutableArray array];
     NSMutableArray<NSString *> *order = [NSMutableArray array];
     for (NSDictionary *item in self.items) {

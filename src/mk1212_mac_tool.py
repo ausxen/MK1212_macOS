@@ -32,8 +32,8 @@ from typing import BinaryIO, Callable, Iterable
 
 
 APP_ID = "325610"
-TOOL_VERSION = "0.8.2"
-PROFILE_COMPATIBILITY_REVISION = "mac-runtime-slots-no-windows-helper-ui-v6-appdata-guards"
+TOOL_VERSION = "0.8.4"
+PROFILE_COMPATIBILITY_REVISION = "mac-runtime-slots-no-windows-helper-ui-v15-dds-contracts"
 SUPPORTED_RUNTIME_EXECUTABLE_SHA256 = (
     "13f5d523019f291f489353fa5d3661bc9a668bb2b0375d6c3201e01d74525c5e"
 )
@@ -302,7 +302,14 @@ def parse_dds(data: bytes) -> DDSInfo:
                    max(1, depth), masks, len(data))
 
 
+def is_luminance8(info: DDSInfo) -> bool:
+    return (not info.fourcc and info.rgb_bits == 8 and info.pf_flags == 0x20000
+            and info.masks == (255, 0, 0, 0))
+
+
 def dds_level_size(info: DDSInfo, width: int, height: int) -> int:
+    if is_luminance8(info):
+        return width * height
     if info.fourcc == "DXT1":
         return max(1, (width + 3) // 4) * max(1, (height + 3) // 4) * 8
     if info.fourcc in ("DXT3", "DXT5"):
@@ -312,8 +319,28 @@ def dds_level_size(info: DDSInfo, width: int, height: int) -> int:
     raise ToolError(f"unsupported DDS format: {info.format_name}")
 
 
+def dds_row_size(info: DDSInfo, width: int) -> int:
+    if is_luminance8(info):
+        return width
+    if info.fourcc in ("DXT1", "DXT3", "DXT5"):
+        return dds_level_size(info, width, 4)
+    if not info.fourcc and info.rgb_bits == 32:
+        return width * 4
+    raise ToolError(f"unsupported DDS format: {info.format_name}")
+
+
+def dds_pitch_or_linear(info: DDSInfo, width: int, height: int, flags: int | None = None) -> int:
+    """Match the header's declared pitch or linear-size convention."""
+    flags = info.flags if flags is None else flags
+    if flags & 0x80000:  # DDSD_LINEARSIZE
+        return dds_level_size(info, width, height)
+    if flags & 0x8:  # DDSD_PITCH
+        return dds_row_size(info, width)
+    return dds_level_size(info, width, height) if info.fourcc else dds_row_size(info, width)
+
+
 def split_dds_levels(data: bytes, info: DDSInfo) -> list[bytes]:
-    if info.caps2 & 0x200 or info.depth > 1:
+    if info.caps2 & (0xFE00 | 0x200000) or info.depth > 1:
         raise ToolError("cubemap/volume DDS transformation is not supported")
     levels, pos, width, height = [], 128, info.width, info.height
     for _ in range(info.effective_mips):
@@ -328,7 +355,7 @@ def split_dds_levels(data: bytes, info: DDSInfo) -> list[bytes]:
     return levels
 
 
-def validate_dds_size(data: bytes, info: DDSInfo) -> None:
+def expected_dds_size(info: DDSInfo) -> int:
     width, height = info.width, info.height
     per_surface = 0
     for _ in range(info.effective_mips):
@@ -338,7 +365,11 @@ def validate_dds_size(data: bytes, info: DDSInfo) -> None:
     if info.depth > 1:
         # Legacy volume layouts shrink depth with each level; avoid guessing.
         raise ToolError("volume DDS validation is not supported")
-    expected = 128 + per_surface * surfaces
+    return 128 + per_surface * surfaces
+
+
+def validate_dds_size(data: bytes, info: DDSInfo) -> None:
+    expected = expected_dds_size(info)
     if len(data) != expected:
         raise ToolError(f"DDS byte count is {len(data)}, expected {expected}")
 
@@ -425,15 +456,257 @@ def upscale_dxt(raw: bytes, width: int, height: int, fourcc: str) -> tuple[bytes
     return bytes(out), width * 2, height * 2
 
 
+def pad_dxt_bottom(raw: bytes, width: int, height: int, target_height: int, fourcc: str) -> bytes:
+    """Extend a BC texture with copies of its last pixel row, without recompression."""
+    block_size = 8 if fourcc == "DXT1" else 16
+    blocks_w, blocks_h = (width + 3) // 4, (height + 3) // 4
+    row_bytes = blocks_w * block_size
+    if len(raw) != row_bytes * blocks_h or target_height < height:
+        raise ToolError("invalid DDS edge-padding dimensions or data")
+    if target_height == height:
+        return raw
+    # Preserve all existing pixel rows. The unused rows of the last block are
+    # filled from the final valid row, then that block row can be repeated.
+    last = bytearray(raw[-row_bytes:])
+    source_row = (height - 1) % 4
+    fields = [(4, 4, 8)] if fourcc == "DXT1" else (
+        [(0, 8, 16), (12, 4, 8)] if fourcc == "DXT3" else
+        [(2, 6, 12), (12, 4, 8)])
+    for bx in range(blocks_w):
+        for offset, size, row_bits in fields:
+            pos = bx * block_size + offset
+            indices = int.from_bytes(last[pos:pos + size], "little")
+            mask = (1 << row_bits) - 1
+            value = (indices >> (source_row * row_bits)) & mask
+            for row in range(source_row + 1, 4):
+                indices = (indices & ~(mask << (row * row_bits))) | (value << (row * row_bits))
+            # Also create a block in which every row repeats the edge.
+            last[pos:pos + size] = indices.to_bytes(size, "little")
+    repeated = bytearray(last)
+    for bx in range(blocks_w):
+        for offset, size, row_bits in fields:
+            pos = bx * block_size + offset
+            indices = int.from_bytes(repeated[pos:pos + size], "little")
+            value = (indices >> (source_row * row_bits)) & ((1 << row_bits) - 1)
+            repeated[pos:pos + size] = sum(value << (row * row_bits) for row in range(4)).to_bytes(size, "little")
+    target_blocks_h = (target_height + 3) // 4
+    return raw[:-row_bytes] + bytes(last) + bytes(repeated) * (target_blocks_h - blocks_h)
+
+
+_DDS_CODEC_PATH = None  # Overridden by tests; production loads the bundled helper.
+_DDS_CODEC = None
+
+
+def load_dds_codec():
+    global _DDS_CODEC
+    if _DDS_CODEC is not None:
+        return _DDS_CODEC
+    source_dir = Path(__file__).resolve().parent
+    path = Path(_DDS_CODEC_PATH) if _DDS_CODEC_PATH else source_dir / "libmk1212-dds-codec.dylib"
+    if _DDS_CODEC_PATH is None and source_dir.name == "src" and not path.is_file():
+        path = source_dir.parent / "build/libmk1212-dds-codec.dylib"
+    if not path.is_file():
+        raise ToolError("DDS converter is missing or inaccessible in the launcher app. "
+                        "Make sure the entire test app is present and try opening it from a local folder.")
+    try:
+        lib = ctypes.CDLL(str(path))
+        fn = lib.mk1212_dds_resize
+        fn.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                       ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+        fn.restype = ctypes.c_int
+        convert = lib.mk1212_dds_convert
+        convert.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                            ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int]
+        convert.restype = ctypes.c_int
+        alpha = lib.mk1212_dds_alpha_mask
+        alpha.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_int, ctypes.c_int]
+        alpha.restype = ctypes.c_int
+        _DDS_CODEC = lib
+        return lib
+    except (OSError, AttributeError) as exc:
+        # dyld errors can contain personal paths. Retain the actual reason
+        # while redacting filesystem paths before it reaches the UI or log.
+        detail = re.sub(r"/(?:[^\s'\"():]+/)*[^\s'\"():]+", "<path>", str(exc))
+        raise ToolError(f"DDS converter could not be loaded: {detail}") from exc
+
+
+def dds_native_format(info: DDSInfo) -> int:
+    compressed = {"DXT1": 1, "DXT3": 2, "DXT5": 3}
+    if info.fourcc in compressed:
+        return compressed[info.fourcc]
+    if not info.fourcc and info.rgb_bits == 32 and (info.pf_flags & 0x41) == 0x41:
+        if info.masks == (0x000000ff, 0x0000ff00, 0x00ff0000, 0xff000000):
+            return 4
+        if info.masks == (0x00ff0000, 0x0000ff00, 0x000000ff, 0xff000000):
+            return 5
+    raise ToolError(f"unsupported DDS pixel layout for format conversion: {info.format_name}")
+
+
+def needs_bc1_opaque(data: bytes, info: DDSInfo, stock: DDSInfo) -> bool:
+    """Match same-size BC1 layouts only for opaque, tightly packed 32-bit mip repairs."""
+    if (stock.fourcc != "DXT1" or stock.pf_flags != 4 or info.fourcc
+            or info.rgb_bits != 32 or info.pf_flags != 0x41
+            or info.masks not in ((0xff, 0xff00, 0xff0000, 0xff000000),
+                                  (0xff0000, 0xff00, 0xff, 0xff000000))
+            or (info.width, info.height) != (stock.width, stock.height)
+            or info.effective_mips >= stock.effective_mips
+            or (info.flags & 8 and info.pitch_or_linear != info.width * 4)):
+        return False
+    for level in split_dds_levels(data, info):
+        alpha = level[3::4]
+        if alpha.count(255) != len(alpha):
+            return False
+    return True
+
+
+def needs_bc1_compressed(data: bytes, info: DDSInfo, stock: DDSInfo) -> bool:
+    """Allow opaque same-size overrides and binary cutouts without losing graded alpha."""
+    if (stock.fourcc != "DXT1" or info.fourcc not in ("DXT3", "DXT5")
+            or info.pf_flags != 4 or stock.pf_flags != 4
+            or info.width < stock.width or info.height < stock.height):
+        return False
+    mask = 0
+    for index, level in enumerate(split_dds_levels(data, info)):
+        flags = load_dds_codec().mk1212_dds_alpha_mask(
+            level, len(level), max(1, info.width >> index), max(1, info.height >> index),
+            dds_native_format(info))
+        if flags < 0:
+            raise ToolError("invalid DDS level for alpha inspection")
+        if not flags:
+            return False
+        mask |= flags
+    if mask == 2:
+        return (info.width, info.height) == (stock.width, stock.height)
+    return mask == 3 and info.effective_mips < stock.effective_mips
+
+
+def convert_mip_chain(info: DDSInfo, levels: list[bytes], width: int, height: int,
+                      srcfmt: int, dstfmt: int) -> list[bytes]:
+    """Use authored levels directly. Filter missing levels in RGBA before encoding."""
+    ratio = width // info.width if width % info.width == 0 else 0
+    aligned = ratio > 0 and not ratio & (ratio - 1) and height == info.height * ratio
+    offset = ratio.bit_length() - 1 if aligned else 0
+
+    def convert(raw, sw, sh, fmt, dw, dh, dest):
+        def size(w, h, encoding):
+            if encoding >= 4:
+                return w * h * 4
+            return ((w + 3) // 4) * ((h + 3) // 4) * (8 if encoding == 1 else 16)
+        if len(raw) != size(sw, sh, fmt):
+            raise ToolError("invalid DDS mip data size")
+        if (sw, sh, fmt) == (dw, dh, dest):
+            return raw
+        output = ctypes.create_string_buffer(size(dw, dh, dest))
+        status = load_dds_codec().mk1212_dds_convert(raw, sw, sh, fmt, output, dw, dh, dest)
+        if status:
+            raise ToolError(f"DDS format conversion failed (status {status})")
+        return output.raw
+
+    result = []
+    full_mips = max(width, height).bit_length()
+    for index in range(full_mips):
+        dw, dh = max(1, width >> index), max(1, height >> index)
+        source_index = max(0, index - offset)
+        if source_index < len(levels):
+            raw = levels[source_index]
+            sw, sh = max(1, info.width >> source_index), max(1, info.height >> source_index)
+            fmt = srcfmt
+            # Keep the last authored mip as the filter input, even when the
+            # output is being transcoded. Resize it first for aspect changes.
+            if source_index == len(levels) - 1 and index >= offset and index + 1 < full_mips:
+                if (sw, sh) != (dw, dh):
+                    raw = convert(raw, sw, sh, fmt, dw, dh, 4)
+                    sw, sh, fmt = dw, dh, 4
+        else:
+            raw = convert(raw, sw, sh, fmt, dw, dh, 4)
+            sw, sh, fmt = dw, dh, 4
+        result.append(convert(raw, sw, sh, fmt, dw, dh, dstfmt))
+    return result
+
+
+def convert_dds_format(data: bytes, stock: DDSInfo) -> tuple[bytes, str]:
+    """Convert mod pixels to the stock encoding for incompatible storage layouts."""
+    info = parse_dds(data)
+    if stock.caps2 & (0xFE00 | 0x200000) or stock.depth > 1:
+        raise ToolError("cubemap/volume DDS stock contract is not supported")
+    if max(info.width, info.height, stock.width, stock.height) > 16384:
+        raise ToolError("DDS dimensions exceed conversion limit")
+    if info.effective_mips > max(info.width, info.height).bit_length() or stock.effective_mips > max(stock.width, stock.height).bit_length():
+        raise ToolError("invalid DDS mip count")
+    levels = split_dds_levels(data, info)
+    srcfmt, dstfmt = dds_native_format(info), dds_native_format(stock)
+    out_info = replace(info, fourcc=stock.fourcc, rgb_bits=stock.rgb_bits,
+                       pf_flags=stock.pf_flags, masks=stock.masks)
+    width, height = max(info.width, stock.width), max(info.height, stock.height)
+    result = convert_mip_chain(info, levels, width, height, srcfmt, dstfmt)
+    full_mips = len(result)
+    flags = (info.flags & ~(0x8 | 0x80000)) | (stock.flags & (0x8 | 0x80000))
+    pitch = dds_pitch_or_linear(out_info, width, height, flags)
+    header = bytearray(patch_dds_header(data, width, height, full_mips, pitch))
+    if not info.fourcc and stock.fourcc == "DXT1":
+        # A re-encoded image no longer carries the source editor's layout metadata.
+        header[32:76] = bytes(44)
+    struct.pack_into("<I", header, 8, flags | 0x20000)
+    # A format conversion does not repack normal vectors into different channels.
+    pixel_flags = (stock.pf_flags & ~0x80000000) | (info.pf_flags & 0x80000000)
+    struct.pack_into("<2I", header, 76, 32, pixel_flags)
+    header[84:88] = stock.fourcc.encode("ascii").ljust(4, b"\0")
+    struct.pack_into("<I", header, 88, stock.rgb_bits)
+    struct.pack_into("<4I", header, 92, *stock.masks)
+    converted = bytes(header) + b"".join(result)
+    validate_dds_size(converted, parse_dds(converted))
+    return converted, f"{info.format_name} -> {stock.format_name}; {info.width}x{info.height}/{info.effective_mips} mips -> {width}x{height}/{full_mips} mips (stock format contract)"
+
+
+def convert_dds_levels(data: bytes, info: DDSInfo, levels: list[bytes], target_w: int,
+                       target_h: int, target_mips: int) -> tuple[bytes, str]:
+    full_mips = max(target_w, target_h).bit_length()
+    if target_mips > full_mips or len(levels) > max(info.width, info.height).bit_length():
+        raise ToolError("invalid DDS mip count")
+    if max(info.width, info.height, target_w, target_h) > 16384:
+        raise ToolError("DDS dimensions exceed conversion limit")
+    fmt = dds_native_format(info)
+    result = convert_mip_chain(info, levels, target_w, target_h, fmt, fmt)
+    pitch = dds_pitch_or_linear(info, target_w, target_h)
+    output = patch_dds_header(data, target_w, target_h, len(result), pitch) + b"".join(result)
+    validate_dds_size(output, parse_dds(output))
+    return output, f"{info.width}x{info.height}/{info.effective_mips} mips -> {target_w}x{target_h}/{len(result)} mips (converted)"
+
+
 def transform_dds(data: bytes, target: DDSInfo) -> tuple[bytes, str]:
     info = parse_dds(data)
+    if target.caps2 & (0xFE00 | 0x200000) or target.depth > 1:
+        raise ToolError("cubemap/volume DDS stock contract is not supported")
+    if max(info.width, info.height, target.width, target.height) > 16384:
+        raise ToolError("DDS dimensions exceed conversion limit")
+    if info.effective_mips > max(info.width, info.height).bit_length():
+        raise ToolError("invalid DDS mip count")
+    if target.effective_mips > max(target.width, target.height).bit_length():
+        raise ToolError("invalid stock DDS mip count")
     levels = split_dds_levels(data, info)
     target_w, target_h = max(info.width, target.width), max(info.height, target.height)
+    # Handle small bottom-edge deficits independently at every existing mip.
+    # Wider aspect-ratio changes and incomplete chains remain fail-closed.
+    full_mips = int(math.floor(math.log2(max(target_w, target_h)))) + 1
+    if (info.fourcc in ("DXT1", "DXT3", "DXT5") and target_w == info.width
+            and info.height < target_h and (target_h - info.height) * 32 <= target_h
+            and info.effective_mips == full_mips and target.effective_mips <= full_mips):
+        padded = [pad_dxt_bottom(level, max(1, info.width >> i), max(1, info.height >> i),
+                                 max(1, target_h >> i), info.fourcc)
+                  for i, level in enumerate(levels)]
+        header = patch_dds_header(data, target_w, target_h, len(padded), dds_pitch_or_linear(info, target_w, target_h))
+        result = header + b"".join(padded)
+        validate_dds_size(result, parse_dds(result))
+        return result, f"{info.width}x{info.height}/{info.effective_mips} mips -> {target_w}x{target_h}/{len(padded)} mips (bottom edge extended)"
     if target_w % info.width or target_h % info.height or target_w // info.width != target_h // info.height:
-        raise ToolError(f"non-uniform DDS promotion {info.width}x{info.height} -> {target_w}x{target_h}")
+        return convert_dds_levels(data, info, levels, target_w, target_h, target.effective_mips)
     ratio = target_w // info.width
     if ratio < 1 or ratio & (ratio - 1):
-        raise ToolError(f"DDS promotion ratio is not a power of two: {ratio}")
+        return convert_dds_levels(data, info, levels, target_w, target_h, target.effective_mips)
+    if ratio > 1 and info.fourcc in ("DXT1", "DXT3", "DXT5") and (info.width % 4 or info.height % 4):
+        return convert_dds_levels(data, info, levels, target_w, target_h, target.effective_mips)
+    if info.fourcc in ("DXT1", "DXT3", "DXT5") and len(levels) < max(info.width, info.height).bit_length():
+        return convert_dds_levels(data, info, levels, target_w, target_h, target.effective_mips)
     prepended: list[bytes] = []
     current, width, height = levels[0], info.width, info.height
     while width < target_w:
@@ -461,7 +734,7 @@ def transform_dds(data: bytes, target: DDSInfo) -> tuple[bytes, str]:
         else:
             raise ToolError(f"cannot synthesize missing {info.format_name} mip levels")
         combined.append(new)
-    linear = dds_level_size(info, target_w, target_h)
+    linear = dds_pitch_or_linear(info, target_w, target_h)
     header = patch_dds_header(data, target_w, target_h, len(combined), linear)
     reason = f"{info.width}x{info.height}/{info.effective_mips} mips -> {target_w}x{target_h}/{len(combined)} mips"
     return header + b"".join(combined), reason
@@ -863,6 +1136,12 @@ def disabled_internal_name(path: str, occupied: set[str]) -> str:
     raise ToolError(f"cannot find unused disabled name for {path}")
 
 
+def read_dds_info(stream: BinaryIO, entry: PackEntry) -> DDSInfo:
+    """Index metadata without copying texture payloads or crossing member boundaries."""
+    stream.seek(entry.offset)
+    return replace(parse_dds(stream.read(min(128, entry.size))), byte_size=entry.size)
+
+
 def stock_dds_contracts(data_root: Path, wanted: set[str]) -> dict[str, DDSInfo]:
     result: dict[str, DDSInfo] = {}
     for pack in sorted(data_root.glob("*.pack"), key=lambda p: p.name.casefold()):
@@ -878,7 +1157,7 @@ def stock_dds_contracts(data_root: Path, wanted: set[str]) -> dict[str, DDSInfo]
         with pack.open("rb") as stream:
             for entry in matches:
                 try:
-                    info = parse_dds(read_entry(stream, entry))
+                    info = read_dds_info(stream, entry)
                 except ToolError:
                     continue
                 key = entry.relative_path.casefold()
@@ -886,6 +1165,129 @@ def stock_dds_contracts(data_root: Path, wanted: set[str]) -> dict[str, DDSInfo]
                 if old is None or (info.width * info.height, info.effective_mips) > (old.width * old.height, old.effective_mips):
                     result[key] = info
     return result
+
+
+MATERIAL_ROLES = ("_diffuse.dds", "_normal.dds", "_gloss_map.dds")
+
+
+def material_keys(key: str) -> tuple[str, ...]:
+    for suffix in MATERIAL_ROLES:
+        if key.endswith(suffix):
+            return tuple(key[:-len(suffix)] + role for role in MATERIAL_ROLES)
+    return ()
+
+
+def atlas_offset(key: str, info: DDSInfo, stock: DDSInfo, contracts: dict[str, DDSInfo]) -> int:
+    """Recognize vertical material sheets by the stock texture set, independent of folder."""
+    if (stock.height <= stock.width or stock.fourcc not in ("DXT1", "DXT3", "DXT5")
+            or info.fourcc != stock.fourcc or info.width <= stock.width):
+        return 0
+    group = material_keys(key)
+    if not group:
+        return 0
+    for member in group:
+        sibling = contracts.get(member)
+        if sibling is None or (sibling.width, sibling.height) != (stock.width, stock.height):
+            return 0
+    scale, remainder = divmod(info.width, stock.width)
+    if remainder or scale & (scale - 1) or info.height != scale * stock.height:
+        return 0
+    return scale.bit_length() - 1
+
+
+def fit_atlas(data: bytes, info: DDSInfo, stock: DDSInfo, offset: int) -> tuple[bytes, str]:
+    """Keep the mod artwork and use the stock row width and mip count."""
+    if (max(info.width, info.height) > 16384 or info.effective_mips > info.full_mips
+            or stock.effective_mips > stock.full_mips or stock.depth > 1
+            or stock.caps2 & (0xFE00 | 0x200000)):
+        raise ToolError("invalid material atlas dimensions or surface layout")
+    levels = split_dds_levels(data, info)
+    end = offset + stock.effective_mips
+    if len(levels) < end:
+        # Generate missing levels by successive 2x filtering, avoiding a
+        # single bilinear sample over a large footprint.
+        fmt = dds_native_format(info)
+        levels = convert_mip_chain(info, levels, info.width, info.height, fmt, fmt)
+    size = dds_pitch_or_linear(info, stock.width, stock.height)
+    header = patch_dds_header(data, stock.width, stock.height, stock.effective_mips, size)
+    result = header + b"".join(levels[offset:end])
+    validate_dds_size(result, parse_dds(result))
+    return result, (f"{info.width}x{info.height}/{info.effective_mips} mips -> "
+                    f"{stock.width}x{stock.height}/{stock.effective_mips} mips (material atlas)")
+
+
+def storage_shortfall(info: DDSInfo, stock: DDSInfo) -> bool:
+    """Compare each available row and level after any required size promotion."""
+    # A raw pixel row has no minimum BC block. Comparing the 1x1 tail
+    # against a padded block would discard graded alpha in 32-bit images.
+    if not info.fourcc and stock.fourcc:
+        return False
+    width, height = max(info.width, stock.width), max(info.height, stock.height)
+    for mip in range(stock.effective_mips):
+        sw, sh = max(1, width >> mip), max(1, height >> mip)
+        tw, th = max(1, stock.width >> mip), max(1, stock.height >> mip)
+        if (dds_level_size(info, sw, sh) < dds_level_size(stock, tw, th)
+                or dds_row_size(info, sw) < dds_row_size(stock, tw)):
+            return True
+    return False
+
+
+def validate_repair(data: bytes, stock: DDSInfo, expected: DDSInfo) -> DDSInfo:
+    info = parse_dds(data)
+    if (info.width < stock.width or info.height < stock.height
+            or not stock.effective_mips <= info.effective_mips <= info.full_mips
+            or info.depth != 1 or info.caps2 & (0xFE00 | 0x200000)
+            or not info.flags & 0x20000 or info.caps & 0x401008 != 0x401008
+            or info.pitch_or_linear != dds_pitch_or_linear(info, info.width, info.height)):
+        raise ToolError("invalid generated DDS dimensions, mip count, caps or pitch")
+    if dds_native_format(info) != dds_native_format(expected) or storage_shortfall(info, stock):
+        raise ToolError("generated DDS has incompatible channels or insufficient storage")
+    validate_dds_size(data, info)
+    return info
+
+
+def plan_dds_repair(stream: BinaryIO, entry: PackEntry, contracts: dict[str, DDSInfo]):
+    key = entry.relative_path.casefold()
+    stock = contracts[key]
+    info = read_dds_info(stream, entry)
+    if stock.effective_mips > stock.full_mips or info.effective_mips > info.full_mips:
+        raise ToolError("invalid DDS mip count")
+    offset = atlas_offset(key, info, stock, contracts)
+    resize = (info.width < stock.width or info.height < stock.height
+              or info.effective_mips < stock.effective_mips)
+    try:
+        src_fmt = dds_native_format(info)
+        # L8 is a storage constraint only. Never guess a color-to-luminance mapping.
+        dst_fmt = None if is_luminance8(stock) else dds_native_format(stock)
+    except ToolError:
+        if resize or offset or (info.fourcc in ("DXT1", "DXT3", "DXT5")
+                                and stock.rgb_bits == 32 and not stock.fourcc):
+            raise
+        return None, "unclassified"
+    if info.depth == 1 and not info.caps2 and entry.size < expected_dds_size(info):
+        raise ToolError("truncated DDS payload for declared mip chain")
+    short = storage_shortfall(info, stock)
+    same_size = (info.width, info.height) == (stock.width, stock.height)
+    inspect_alpha = dst_fmt == 1 and src_fmt in (2, 3) and same_size
+    reorder = same_size and src_fmt >= 4 and dst_fmt in (4, 5) and src_fmt != dst_fmt
+    if not (resize or offset or short or inspect_alpha or reorder):
+        return None, "unchanged"
+    data = read_entry(stream, entry)
+    if offset:
+        transformed, reason = fit_atlas(data, info, stock, offset)
+        expected = info
+    elif (short or reorder or needs_bc1_compressed(data, info, stock)
+          or needs_bc1_opaque(data, info, stock)):
+        transformed, reason = convert_dds_format(data, stock)
+        expected = stock
+    elif resize:
+        transformed, reason = transform_dds(data, stock)
+        expected = info
+    else:
+        return None, "preserved_alpha"
+    result = validate_repair(transformed, stock, expected)
+    return {"entry": entry, "data": transformed, "reason": reason,
+            "source": vars(info), "target": vars(result)}, "repaired"
 
 
 def plan_compatibility(game_root: Path, packs: list[Path]) -> tuple[list[dict], dict[str, tuple[Path, PackEntry]]]:
@@ -896,7 +1298,10 @@ def plan_compatibility(game_root: Path, packs: list[Path]) -> tuple[list[dict], 
         if metadata["pack_type"] not in (3, 4):
             raise ToolError(f"selected pack has unsupported type {metadata['pack_type']}: {pack}")
         dds_entries = [e for e in entries if e.relative_path.casefold().endswith(".dds")]
-        wanted.update(e.relative_path.casefold() for e in dds_entries)
+        for entry in dds_entries:
+            key = entry.relative_path.casefold()
+            wanted.add(key)
+            wanted.update(material_keys(key))
         parsed.append((pack, metadata, entries, dds_entries))
     stock_contracts = stock_dds_contracts(game_root / "TotalWarAttilaData/data", wanted)
     # The confirmed ARM64 failures violate same-path stock asset contracts.
@@ -904,27 +1309,27 @@ def plan_compatibility(game_root: Path, packs: list[Path]) -> tuple[list[dict], 
     # not coerce intentional mod-to-mod replacements: those may differ in DDS
     # format and dimensions, and rewriting them would alter mod semantics.
     plan: list[dict] = []
+    winners: dict[str, int] = {}
     for order, (pack, metadata, entries, dds_entries) in enumerate(parsed, 1):
         repairs = []
+        audit = {"winning": 0, "shadowed": 0, "no_stock": 0, "unchanged": 0,
+                 "unclassified": 0, "preserved_alpha": 0, "repaired": 0}
         with pack.open("rb") as stream:
             for entry in dds_entries:
                 key = entry.relative_path.casefold()
-                stock = stock_contracts.get(key)
-                try:
-                    source_data = read_entry(stream, entry)
-                    source_info = parse_dds(source_data)
-                except ToolError as exc:
-                    if stock is not None:
-                        raise ToolError(f"unsafe DDS override cannot be validated: {entry.relative_path} in {pack.name}: {exc}")
+                winner = winners.setdefault(key, order)
+                audit["winning" if winner == order else "shadowed"] += 1
+                if key not in stock_contracts:
+                    audit["no_stock"] += 1
                     continue
-                if stock is not None and (source_info.width < stock.width or source_info.height < stock.height or source_info.effective_mips < stock.effective_mips):
-                    try:
-                        transformed, reason = transform_dds(source_data, stock)
-                    except ToolError as exc:
-                        raise ToolError(f"unsafe DDS override needs unsupported transformation: {entry.relative_path} in {pack.name}: {exc}") from exc
-                    repaired_info = parse_dds(transformed)
-                    repairs.append({"entry": entry, "data": transformed, "reason": reason,
-                                    "source": vars(source_info), "target": vars(repaired_info)})
+                try:
+                    repair, decision = plan_dds_repair(stream, entry, stock_contracts)
+                except ToolError as exc:
+                    raise ToolError(f"unsafe DDS override needs unsupported transformation: {entry.relative_path} in {pack.name}: {exc}") from exc
+                audit[decision] += 1
+                if repair:
+                    repair["winning_order"] = winner
+                    repairs.append(repair)
         # ATTILA resolves collisions between auto-loaded movie packs in
         # ascending filename order, with the later pack winning.  `packs` is
         # intentionally highest-priority first, so reverse only the generated
@@ -936,7 +1341,7 @@ def plan_compatibility(game_root: Path, packs: list[Path]) -> tuple[list[dict], 
         overlay_name = f"{GENERATED_PREFIX}{autoload_order:03d}_repair_{safe}_movie.pack" if repairs else None
         plan.append({"order": order, "autoload_order": autoload_order,
                      "source": pack, "metadata": metadata, "entries": entries,
-                     "repairs": repairs, "content_name": content_name, "overlay_name": overlay_name})
+                     "dds_audit": audit, "repairs": repairs, "content_name": content_name, "overlay_name": overlay_name})
     lua_winners: dict[str, tuple[Path, PackEntry]] = {}
     for pack, _, entries, _ in parsed:
         for entry in entries:
@@ -959,6 +1364,14 @@ def write_overlay(path: Path, repairs: list[dict], timestamp: int) -> None:
         stream.flush()
         os.fsync(stream.fileno())
     os.chmod(path, 0o644)
+    metadata, entries = read_pack(path)
+    if metadata["pack_type"] != 4 or len(entries) != len(repairs):
+        raise ToolError("repair pack index verification failed")
+    with path.open("rb") as stream:
+        for entry, repair in zip(entries, repairs):
+            if (entry.internal_path != repair["entry"].internal_path
+                    or read_entry(stream, entry) != repair["data"]):
+                raise ToolError(f"repair pack verification failed for {entry.relative_path}")
 
 
 def write_content_clone(source: Path, destination: Path, metadata: dict, entries: list[PackEntry], repairs: list[dict]) -> None:
@@ -1084,10 +1497,10 @@ def source_record(pack: Path, pack_type: int,
     digest = sha256_path_with_progress(pack, progress) if progress else sha256_path(pack)
     after = pack.stat()
     if (after.st_size != stat.st_size or after.st_mtime_ns != stat.st_mtime_ns or
-            after.st_dev != stat.st_dev or after.st_ino != stat.st_ino):
+            after.st_dev != stat.st_dev or after.st_ino != stat.st_ino or after.st_ctime_ns != stat.st_ctime_ns):
         raise ToolError(f"Workshop source changed while it was being hashed: {pack}")
     return {"name": pack.name, "path": str(pack), "size": stat.st_size,
-            "mtime_ns": stat.st_mtime_ns, "device": stat.st_dev, "inode": stat.st_ino,
+            "mtime_ns": stat.st_mtime_ns, "ctime_ns": stat.st_ctime_ns, "device": stat.st_dev, "inode": stat.st_ino,
             "sha256": digest, "pack_type": pack_type,
             "optional": pack.name.casefold() not in {name.casefold() for _, name in CANONICAL_PACKS}}
 
@@ -1375,12 +1788,13 @@ def build_profile_cache(state_dir: Path, game_root: Path, records: list[dict],
     staging = cache_root / f".{key}.building-{os.getpid()}"
     if staging.exists():
         raise ToolError(f"stale profile staging directory exists: {staging}")
-    staging.mkdir()
     packs = [Path(record["path"]) for record in records]
     if progress:
         progress(f"Inspecting {len(packs)} packs for the {key} cache profile")
     plan, lua_winners = prepared if prepared is not None else plan_compatibility(game_root, packs)
+    staging.mkdir()
     profile = {"key": key, "created_at": utc_now(), "cache_dir": str(profile_dir),
+               "dds_audit": [item.get("dds_audit", {}) for item in plan],
                "pack_names": [record["name"] for record in records], "source_packs": records,
                "compatibility_revision": PROFILE_COMPATIBILITY_REVISION,
                "files": [], "dds_repairs": [], "lua_repairs": [],
@@ -1410,6 +1824,7 @@ def build_profile_cache(state_dir: Path, game_root: Path, records: list[dict],
                     profile["dds_repairs"].append({"source_pack": str(source),
                                                    "path": repair["entry"].relative_path,
                                                    "reason": repair["reason"],
+                                                   "winning_order": repair["winning_order"],
                                                    "disabled_path": repair["disabled_path"]})
         for index, (_, (source, entry)) in enumerate(sorted(lua_winners.items()), start=1):
             if progress and (index == 1 or index % 25 == 0 or index == len(lua_winners)):
@@ -1434,14 +1849,16 @@ def build_profile_cache(state_dir: Path, game_root: Path, records: list[dict],
         os.chmod(used_path, 0o444)
         profile["used_mods"] = {"cache_relative_path": "used_mods.txt", "size": len(used_data),
                                 "sha256": sha256_bytes(used_data)}
+        failures = verify_profile(dict(profile, cache_dir=str(staging)))
+        if failures:
+            raise ToolError("staged cache verification failed: " + failures[0])
+        if any(not source_matches(record) for record in records):
+            raise ToolError("Workshop files changed during cache preparation. Retry when Steam finishes updating.")
         save_json(staging / "profile.json", profile)
         os.replace(staging, profile_dir)
     except BaseException:
         shutil.rmtree(staging, ignore_errors=True)
         raise
-    failures = verify_profile(profile)
-    if failures:
-        raise ToolError("new profile cache verification failed:\n  " + "\n  ".join(failures))
     if progress:
         progress(f"Cache profile {key} is complete and verified")
     return profile
@@ -1639,6 +2056,10 @@ LAUNCHER_HELP = """Using the MK1212 macOS Launcher
 
 4. Feral's Total War: ATTILA launcher will appear next. Do not enable any mods there. Leave every mod unchecked and start the game normally. This launcher has already activated the selected MK1212 packs and submods in the correct order.
 
+Launcher Updates
+
+Click Check for Updates in the top right to compare your launcher with the latest GitHub release. Choose Download Update to open the disk image in your browser. Quit the launcher before running the installer.
+
 ATTILA Updates
 
 This launcher deliberately supports only Feral ATTILA 1.6.1 build 480285.103778. If Steam or Feral changes the ATTILA executable, the launcher stops before enabling mods or applying the ten-slot patch and asks you to check for a newer launcher version. This is a safety measure and does not mean your game installation is damaged.
@@ -1649,7 +2070,7 @@ Clear Cache deletes the entire launcher cache to free disk space, including save
 
 Rebuild Cache
 
-Use Rebuild Cache only for troubleshooting—for example, after a Workshop update or if the game is not reflecting your selected submods. It safely discards the launcher's generated compatibility packs and recreates them from the installed Workshop files. It does not modify the original Workshop downloads.
+When installed Workshop packs change, the launcher refreshes the cache automatically after you confirm your selection. Let Steam finish downloading before launching. Use Rebuild Cache for troubleshooting if the game still shows the wrong content. It recreates the launcher’s cache and leaves Workshop downloads unchanged.
 
 Cancelling this window does not launch ATTILA.
 """
@@ -1847,6 +2268,7 @@ def install_command(args: argparse.Namespace) -> None:
     if cache_root.exists():
         raise ToolError(f"unledgered compatibility cache already exists: {cache_root}")
     packs = selected_packs(game_root, args.profile, args.load_order_file)
+    initial_stats = [pack.stat() for pack in packs]
     report_rebuild_progress(state_dir, f"Analyzing {len(packs)} installed mod packs")
     plan, lua_winners = plan_compatibility(game_root, packs)
     current_manifest = manifest.read_bytes()
@@ -1856,6 +2278,10 @@ def install_command(args: argparse.Namespace) -> None:
     backup = manifest_backup(manifest, state_dir, "install")
     metadata_by_path = {str(item["source"]): item["metadata"] for item in plan}
     sources = [source_record(pack, metadata_by_path[str(pack)]["pack_type"]) for pack in packs]
+    for before, record in zip(initial_stats, sources):
+        if (before.st_dev, before.st_ino, before.st_mtime_ns, before.st_ctime_ns, before.st_size) != (
+                record["device"], record["inode"], record["mtime_ns"], record["ctime_ns"], record["size"]):
+            raise ToolError("Workshop files changed during analysis. Retry when Steam finishes updating.")
     state = {"schema": 3, "tool_version": TOOL_VERSION, "status": "preparing", "created_at": utc_now(),
              "game_root": str(game_root), "data_root": str(data_root), "manifest": str(manifest),
              "cache_root": str(cache_root), "profile": args.profile,
@@ -1956,7 +2382,7 @@ def verify_command(args: argparse.Namespace) -> None:
     changed_sources = []
     for record in state["source_packs"]:
         path = Path(record["path"])
-        if not path.is_file() or path.stat().st_size != record["size"] or path.stat().st_mtime_ns != record["mtime_ns"]:
+        if not source_matches(record):
             changed_sources.append(str(path))
         elif not args.quick and sha256_path(path) != record["sha256"]:
             changed_sources.append(str(path))
@@ -2021,40 +2447,19 @@ def verify_command(args: argparse.Namespace) -> None:
               f"and the {location} live tree ({result['mode']}).")
 
 
+def source_matches(record: dict) -> bool:
+    path = Path(record["path"])
+    if not path.is_file():
+        return False
+    stat = path.stat()
+    return (stat.st_size == record["size"] and stat.st_mtime_ns == record["mtime_ns"]
+            and stat.st_dev == record.get("device", stat.st_dev)
+            and stat.st_ino == record.get("inode", stat.st_ino)
+            and stat.st_ctime_ns == record.get("ctime_ns", stat.st_ctime_ns))
+
+
 def changed_source_records(state: dict) -> list[dict]:
-    changed = []
-    for record in state["source_packs"]:
-        path = Path(record["path"])
-        if not path.is_file():
-            changed.append(record)
-            continue
-        stat = path.stat()
-        if (stat.st_size != record["size"] or stat.st_mtime_ns != record["mtime_ns"] or
-                ("device" in record and stat.st_dev != record["device"]) or
-                ("inode" in record and stat.st_ino != record["inode"])):
-            changed.append(record)
-    return changed
-
-
-def confirm_source_rebuild(records: list[dict]) -> bool:
-    names = [record["name"] for record in records[:8]]
-    if len(records) > len(names):
-        names.append(f"and {len(records) - len(names)} more")
-    message = ("Workshop files changed since this profile was prepared:\n\n" +
-               "\n".join(names) +
-               "\n\nRebuild the compatibility cache from the current files? "
-               "This may take a few minutes; progress is recorded in the launcher log.")
-    script = '''on run argv
-try
-    display dialog (item 1 of argv) with title "MK1212 Mac Launcher" buttons {"Cancel", "Rebuild Cache"} default button "Rebuild Cache" cancel button "Cancel"
-    return "REBUILD"
-on error number -128
-    return "CANCEL"
-end try
-end run'''
-    result = subprocess.run(["/usr/bin/osascript", "-e", script, "--", message],
-                            capture_output=True, text=True)
-    return result.returncode == 0 and result.stdout.strip() == "REBUILD"
+    return [record for record in state["source_packs"] if not source_matches(record)]
 
 
 def load_resumable_orphan_profile(cache_root: Path, records: list[dict]) -> dict | None:
@@ -2100,12 +2505,7 @@ def rebuild_profiles_for_current_sources(state_dir: Path, state: dict) -> None:
         path = Path(old_record["path"])
         if not path.is_file():
             raise ToolError(f"Workshop source is missing; resubscribe before rebuilding: {path}")
-        stat = path.stat()
-        same_file = (("device" not in old_record or stat.st_dev == old_record["device"]) and
-                     ("inode" not in old_record or stat.st_ino == old_record["inode"]))
-        unchanged = (same_file and stat.st_size == old_record["size"] and
-                     stat.st_mtime_ns == old_record["mtime_ns"])
-        if unchanged:
+        if source_matches(old_record) and "ctime_ns" in old_record:
             new_sources.append(dict(old_record))
             progress(f"Workshop sources checked: {index}/{len(current_sources)} ({path.name} unchanged)")
             continue
@@ -2165,10 +2565,7 @@ def rebuild_profiles_for_current_sources(state_dir: Path, state: dict) -> None:
         progress("Checking that Workshop packs stayed unchanged during the rebuild", notify=True)
         for index, record in enumerate(new_sources, start=1):
             path = Path(record["path"])
-            stat = path.stat()
-            if (stat.st_size != record["size"] or stat.st_mtime_ns != record["mtime_ns"] or
-                    ("device" in record and stat.st_dev != record["device"]) or
-                    ("inode" in record and stat.st_ino != record["inode"])):
+            if not source_matches(record):
                 raise ToolError(f"Workshop source changed during rebuild; retry after it finishes updating: {path}")
             if index % 4 == 0 or index == len(new_sources):
                 progress(f"Workshop stability check: {index}/{len(new_sources)}")
@@ -2183,7 +2580,7 @@ def rebuild_profiles_for_current_sources(state_dir: Path, state: dict) -> None:
         save_json(state_dir / "state.json", updated)
         state.clear()
         state.update(updated)
-        progress("Workshop cache refresh complete; the submod selector will open next", notify=True)
+        progress("Workshop cache refresh complete", notify=True)
     except Exception as exc:
         progress(f"Refresh paused before the state file was updated: {exc}. "
                  "Completed cache folders were preserved for resume.", notify=True)
@@ -2338,6 +2735,7 @@ def configure_command(args: argparse.Namespace) -> None:
     state["optional_load_order"] = choice["order"]
     state["selected_optional_packs"] = choice["selected"]
     repair_incomplete_cache(state_dir, state)
+    rebuild_changed_workshop_sources_for_launch(state_dir, state)
     names = selected_names(state, choice["selected"])
     profile = ensure_profile_with_progress(state_dir, state, names)
     save_json(state_dir / "state.json", state)
@@ -2430,12 +2828,20 @@ def preflight_launch_executable(args: argparse.Namespace, state_dir: Path) -> tu
 def rebuild_changed_workshop_sources_for_launch(state_dir: Path, state: dict) -> bool:
     """Keep Workshop refresh behavior separate from executable compatibility."""
     changed = changed_source_records(state)
-    if not changed:
+    if not changed and all("ctime_ns" in r for r in state["source_packs"]):
         return True
-    if not confirm_source_rebuild(changed):
-        print("Workshop cache rebuild cancelled.")
-        return False
-    rebuild_profiles_for_current_sources(state_dir, state)
+    if game_running() or (state_dir / "activation.json").exists():
+        raise ToolError("Workshop refresh requires an inactive game and launcher session")
+    done = start_rebuild_progress_window(
+        state_dir, "Updating compatibility cache",
+        "Checking Workshop files and preparing the selected mods.",
+    )
+    try:
+        rebuild_profiles_for_current_sources(state_dir, state)
+    except BaseException:
+        save_json(done, {"status": "failed", "message": "Workshop refresh stopped. ATTILA was not started."})
+        raise
+    save_json(done, {"status": "success", "message": "Workshop cache updated."})
     return True
 
 
@@ -2447,6 +2853,10 @@ def launch_command(args: argparse.Namespace) -> None:
         preflight_launch_executable(args, state_dir)
     except (MissingGameExecutableError, UnsupportedGameExecutableError) as exc:
         show_executable_compatibility_error(exc)
+    # Detect a missing or blocked bundled converter before hashing Workshop
+    # sources or changing the cache. Source checkouts build the helper on demand.
+    if Path(__file__).resolve().parent.name == "Resources":
+        load_dds_codec()
     state = prepare_launch_state(args, state_dir)
     if state.get("status") != "prepared":
         raise ToolError(f"state is {state.get('status')!r}, not prepared")

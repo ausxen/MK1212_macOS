@@ -19,3 +19,10 @@ library into the genuine Feral process. It refuses unknown executable hashes,
 Mach-O UUIDs, or instruction preimages and writes only to private process
 memory. Changes to supported versions, offsets, guards, or memory protections
 should be reviewed as security-sensitive.
+
+The optional Check for Updates button requests public release metadata from
+GitHub only when clicked. Version comparison happens locally. The request
+does not include the installed version, pack inventory, logs or account
+credentials. The launcher builds download links from a fixed repository,
+a numeric release tag and the expected installer name. It opens the browser
+only on request and never executes a downloaded installer.

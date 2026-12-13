@@ -19,21 +19,35 @@ fi
 build_root="$(mktemp -d /private/tmp/mk1212-test-app.XXXXXX)"
 trap 'rm -rf "$build_root"' EXIT
 runtime_library="$build_root/libmk1212-slot-runtime-patch.dylib"
+dds_library="$build_root/libmk1212-dds-codec.dylib"
 launcher_gui="$build_root/mk1212-launcher-gui"
 gui_app_root="$app_root/Contents/Resources/MK1212 Launcher UI.app"
 signing_identity="${CODESIGN_IDENTITY:--}"
+test_bundle_id="${TEST_BUNDLE_ID:-local.mk1212.mac-launcher.test}"
+if [[ ! "$test_bundle_id" =~ '^[A-Za-z0-9.-]+$' ]]; then
+    print -u2 "Invalid test bundle identifier"
+    exit 1
+fi
 
 "$repo_root/scripts/build-runtime-patch" "$runtime_library" >/dev/null
+"$repo_root/scripts/build-dds-codec" "$dds_library" >/dev/null
 "$repo_root/scripts/build-launcher-gui" "$launcher_gui" >/dev/null
 
 mkdir -p "$app_root/Contents/MacOS" "$app_root/Contents/Resources"
 mkdir -p "$gui_app_root/Contents/MacOS" "$gui_app_root/Contents/Resources"
 cp "$repo_root/app/Info.plist" "$app_root/Contents/Info.plist"
+# A distinct bundle identity keeps Launch Services from resolving the test
+# candidate to the installed launcher, which has the production identifier.
+/usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $test_bundle_id" "$app_root/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c 'Set :CFBundleName MK1212 v0.8.4 Test' "$app_root/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c 'Set :CFBundleDisplayName MK1212 v0.8.4 Test' "$app_root/Contents/Info.plist"
 cp "$repo_root/app/launcher" "$app_root/Contents/MacOS/MK1212 Mac Launcher"
 cp "$repo_root/src/mk1212_mac_tool.py" "$app_root/Contents/Resources/mk1212_mac_tool.py"
 cp "$runtime_library" "$app_root/Contents/Resources/libmk1212-slot-runtime-patch.dylib"
+cp "$dds_library" "$app_root/Contents/Resources/libmk1212-dds-codec.dylib"
 cp "$repo_root/app/MK1212MacLauncher.icns" "$app_root/Contents/Resources/MK1212MacLauncher.icns"
 cp "$repo_root/app/gui/Info.plist" "$gui_app_root/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier ${test_bundle_id}.ui" "$gui_app_root/Contents/Info.plist"
 cp "$repo_root/docs/assets/page_img/social-preview.jpg" "$gui_app_root/Contents/Resources/launcher-splash.jpg"
 cp "$launcher_gui" "$gui_app_root/Contents/MacOS/mk1212-launcher-gui"
 
@@ -46,6 +60,9 @@ sign_args=(--force --deep --sign "$signing_identity")
 if [[ "$signing_identity" != "-" ]]; then
     sign_args+=(--options runtime --timestamp)
 fi
+# The picker is a standalone bundle in Resources, so sign it before its parent.
+codesign "${sign_args[@]}" "$gui_app_root"
+codesign --verify --strict "$gui_app_root"
 codesign "${sign_args[@]}" "$app_root"
 codesign --verify --deep --strict --verbose=2 "$app_root"
 print "$app_root"

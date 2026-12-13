@@ -3,7 +3,7 @@ set -euo pipefail
 export COPYFILE_DISABLE=1
 
 repo_root="${0:A:h:h}"
-version="${VERSION:-0.8.3}"
+version="${VERSION:-0.8.4}"
 output="${1:-$repo_root/dist/MK1212-macOS-${version}.pkg}"
 signing_identity="${CODESIGN_IDENTITY:--}"
 installer_identity="${INSTALLER_IDENTITY:-}"
@@ -21,6 +21,7 @@ app_root="$install_root/MK1212 Mac Launcher.app"
 gui_app_root="$app_root/Contents/Resources/MK1212 Launcher UI.app"
 uninstaller_root="$install_root/Uninstall MK1212 Mac Launcher.app"
 runtime_library="$build_root/libmk1212-slot-runtime-patch.dylib"
+dds_library="$build_root/libmk1212-dds-codec.dylib"
 launcher_gui="$build_root/mk1212-launcher-gui"
 uninstaller_executable="$build_root/Uninstall MK1212 Mac Launcher"
 component_pkg="$build_root/MK1212MacLauncherComponent.pkg"
@@ -33,6 +34,7 @@ mkdir -p "$installer_resources"
 mkdir -p "${output:h}"
 
 "$repo_root/scripts/build-runtime-patch" "$runtime_library" >/dev/null
+"$repo_root/scripts/build-dds-codec" "$dds_library" >/dev/null
 "$repo_root/scripts/build-launcher-gui" "$launcher_gui" >/dev/null
 "$repo_root/scripts/build-uninstaller" "$uninstaller_executable" >/dev/null
 
@@ -40,6 +42,7 @@ cp "$repo_root/app/Info.plist" "$app_root/Contents/Info.plist"
 cp "$repo_root/app/launcher" "$app_root/Contents/MacOS/MK1212 Mac Launcher"
 cp "$repo_root/src/mk1212_mac_tool.py" "$app_root/Contents/Resources/mk1212_mac_tool.py"
 cp "$runtime_library" "$app_root/Contents/Resources/libmk1212-slot-runtime-patch.dylib"
+cp "$dds_library" "$app_root/Contents/Resources/libmk1212-dds-codec.dylib"
 cp "$repo_root/app/MK1212MacLauncher.icns" "$app_root/Contents/Resources/MK1212MacLauncher.icns"
 cp "$repo_root/app/gui/Info.plist" "$gui_app_root/Contents/Info.plist"
 cp "$repo_root/docs/assets/page_img/social-preview.jpg" "$gui_app_root/Contents/Resources/launcher-splash.jpg"
@@ -49,7 +52,7 @@ cp "$repo_root/app/uninstaller/Info.plist" "$uninstaller_root/Contents/Info.plis
 cp "$uninstaller_executable" "$uninstaller_root/Contents/MacOS/Uninstall MK1212 Mac Launcher"
 cp "$repo_root/app/MK1212MacLauncher.icns" "$uninstaller_root/Contents/Resources/MK1212MacLauncher.icns"
 cp "$repo_root/INSTALL.txt" "$install_root/README.txt"
-cp "$repo_root/RELEASE-NOTES-0.8.3.md" "$install_root/RELEASE-NOTES-0.8.3.md"
+cp "$repo_root/RELEASE-NOTES-0.8.4.md" "$install_root/RELEASE-NOTES-0.8.4.md"
 cp "$repo_root/installer/resources/Welcome.html" "$installer_resources/Welcome.html"
 cp "$repo_root/installer/resources/Conclusion.html" "$installer_resources/Conclusion.html"
 
@@ -78,6 +81,9 @@ sign_args=(--force --deep --sign "$signing_identity")
 if [[ "$signing_identity" != "-" ]]; then
     sign_args+=(--options runtime --timestamp)
 fi
+# The picker is a standalone bundle in Resources, so sign it before its parent.
+codesign "${sign_args[@]}" "$gui_app_root"
+codesign --verify --strict "$gui_app_root"
 codesign "${sign_args[@]}" "$app_root"
 codesign --verify --deep --strict --verbose=2 "$app_root"
 codesign "${sign_args[@]}" "$uninstaller_root"
